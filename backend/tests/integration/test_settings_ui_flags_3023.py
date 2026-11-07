@@ -161,6 +161,7 @@ class TestWhatItExposes:
             "user_notifications_enabled",
             "currency",
             "check_updates",
+            "hide_developer_mode_warning",
             "queue_shortest_first",
             "filament_override_inventory",
             "use_slicer_api",
