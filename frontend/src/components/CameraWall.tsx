@@ -7,7 +7,7 @@ import { CameraTile, type CameraTileMode, type CameraTilePreheat, type CameraTil
 import { CameraTileControls } from './CameraTileControls';
 import type { CamWallControlsMode } from './camWallControls';
 import { filterKnownHMSErrors } from './HMSErrorModal';
-import { api, type PrinterStatus } from '../api/client';
+import { api, type PrinterStatus, type SharedAmsTray } from '../api/client';
 import type { TimeFormat } from '../utils/date';
 
 // The wall only ever reads these three fields off a printer, so it asks for no
@@ -33,11 +33,48 @@ export interface CameraWallStatus {
   subtask_name?: string | null;
   gcode_file?: string | null;
   hms_errors?: PrinterStatus['hms_errors'];
-  // Not in the kiosk feed: a kiosk tile shows neither (#3479).
-  temperatures?: PrinterStatus['temperatures'];
   chamber_light?: boolean;
   // A queue job heating the printer before it is sent (#3839).
   queue_preheat?: CameraTilePreheat | null;
+  awaiting_plate_clear?: boolean;
+  temperatures?: {
+    nozzle?: number;
+    nozzle_2?: number;
+    bed?: number;
+    chamber?: number;
+  };
+  ams_trays?: SharedAmsTray[];
+}
+
+function extractAmsTrays(status?: PrinterStatus): SharedAmsTray[] {
+  if (!status) return [];
+  const trays: SharedAmsTray[] = [];
+  for (const unit of status.ams ?? []) {
+    for (const t of unit.tray ?? []) {
+      if (t.tray_type || t.tray_color) {
+        trays.push({
+          ams_id: unit.id,
+          slot_id: t.id,
+          type: t.tray_sub_brands || t.tray_type || 'Filament',
+          color: t.tray_color ?? null,
+          remain: t.remain ?? null,
+        });
+      }
+    }
+  }
+  const vtTrays = Array.isArray(status.vt_tray) ? status.vt_tray : status.vt_tray ? [status.vt_tray] : [];
+  for (const vt of vtTrays) {
+    if (vt.tray_type || vt.tray_color) {
+      trays.push({
+        ams_id: -1,
+        slot_id: vt.id ?? 254,
+        type: vt.tray_sub_brands || vt.tray_type || 'Filament',
+        color: vt.tray_color ?? null,
+        remain: vt.remain ?? null,
+      });
+    }
+  }
+  return trays;
 }
 
 interface CameraWallProps {
@@ -114,7 +151,15 @@ export function CameraWall({
   const fetchedStatuses = useMemo(() => {
     const map = new Map<number, CameraWallStatus | undefined>();
     ownQueries.forEach((p, i) => {
-      map.set(p.id, statusQueries[i]?.data);
+      const data = statusQueries[i]?.data;
+      if (data) {
+        map.set(p.id, {
+          ...data,
+          ams_trays: extractAmsTrays(data),
+        });
+      } else {
+        map.set(p.id, undefined);
+      }
     });
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -365,8 +410,10 @@ export function CameraWall({
                   filterKnownHMSErrors(statusByPrinter.get(p.id)?.hms_errors ?? []).length
                 }
                 queuePreheat={status?.queue_preheat ?? null}
-                temperatures={status?.temperatures ?? null}
                 timeFormat={timeFormat}
+                awaitingPlateClear={statusByPrinter.get(p.id)?.awaiting_plate_clear ?? false}
+                temperatures={statusByPrinter.get(p.id)?.temperatures ?? status?.temperatures ?? null}
+                amsTrays={statusByPrinter.get(p.id)?.ams_trays}
                 onClick={onTileClick ? () => onTileClick(p.id, p.name) : undefined}
               />
               {/* Beside the tile, not in it: the tile is a button. Shown on
