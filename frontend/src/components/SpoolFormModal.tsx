@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { X, Loader2, Save, Beaker, Palette, Zap, Tag, Link2, Unlink, Printer } from 'lucide-react';
+import { X, Loader2, Save, Beaker, Palette, Zap, Tag, Link2, Unlink, Printer, Barcode } from 'lucide-react';
 import { api, ApiError } from '../api/client';
 import type { InventorySpool, Supplier, SlicerSetting, SpoolCatalogEntry, LocalPreset, BuiltinFilament, SpoolmanBulkCreateResult, SpoolFilamentPresetInput, SpoolKProfileInput, SpoolmanFilamentEntry, ResolvedProfileDefault, ThreeDfpFilament } from '../api/client';
+import type { BambuSpoolPrefill } from './BambuFilamentScannerModal';
 import { Button } from './Button';
 import { useToast } from '../contexts/ToastContext';
 import type {
@@ -61,6 +62,10 @@ interface SpoolFormModalProps {
   spoolmanMode?: boolean;
   /** Query key to invalidate after mutations (differs for Spoolman vs local). */
   spoolsQueryKey?: string[];
+  /** Optional prefill from the official Bambu Filament Scanner. */
+  prefill?: BambuSpoolPrefill | null;
+  /** Optional callback to open the official Bambu Filament Scanner from inside the Add Spool modal. */
+  onOpenBambuScanner?: () => void;
 }
 
 export function SpoolFormModal({
@@ -73,6 +78,8 @@ export function SpoolFormModal({
   onSpoolsCreated,
   spoolmanMode = false,
   spoolsQueryKey = ['inventory-spools'],
+  prefill = null,
+  onOpenBambuScanner,
 }: SpoolFormModalProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -589,6 +596,30 @@ export function SpoolFormModal({
             is_purchase_source: isCopying ? false : link.is_purchase_source,
           }))
         );
+      } else if (prefill && mode === 'create') {
+        const validRgba = prefill.rgba && /^[0-9A-Fa-f]{8}$/.test(prefill.rgba) ? prefill.rgba : '808080FF';
+        setFormData({
+          ...defaultFormData,
+          brand: prefill.brand || 'Bambu Lab',
+          material: prefill.material || '',
+          subtype: prefill.subtype || '',
+          color_name: prefill.color_name || '',
+          rgba: validRgba,
+          extra_colors: prefill.extra_colors || '',
+          effect_type: prefill.effect_type || '',
+          label_weight: prefill.label_weight || 1000,
+          core_weight: prefill.core_weight ?? 250,
+          core_weight_catalog_id: prefill.core_weight_catalog_id ?? null,
+          slicer_filament: prefill.slicer_filament || '',
+          note: prefill.note || '',
+          material_number: prefill.material_number || '',
+          location_id: prefill.location_id ?? null,
+        });
+        setPresetInputValue(prefill.slicer_filament_name || prefill.slicer_filament || '');
+        setNozzleTemps(emptyNozzleTemps);
+        rangeSeed.current = { expected: prefill.slicer_filament || '', lookup: true };
+        setSelectedProfiles(new Map());
+        setSupplierLinks([]);
       } else {
         // Create: start from the last created spool (#3619). Not for edit or
         // copy, which carry the spool they were opened on.
@@ -623,7 +654,7 @@ export function SpoolFormModal({
           ? { brand: last.brand ?? '', material: last.material ?? '', subtype: last.subtype ?? '', code: last.slicer_filament }
           : null;
       }
-      if (spool || !isCreating) {
+      if (spool || !isCreating || (prefill && mode === 'create')) {
         setLastApplied(null);
         setPendingLast(null);
       }
@@ -633,7 +664,7 @@ export function SpoolFormModal({
       // stuck in quick-add layout (no preset field, no PA-profile tab) with no
       // control to switch back.
       setQuickAdd(false);
-      setQuantity(1);
+      setQuantity(prefill && mode === 'create' ? Math.max(1, prefill.quantity || 1) : 1);
       setErrors({});
       setActiveTab('filament');
       setSelectedGroupId('');
@@ -648,9 +679,13 @@ export function SpoolFormModal({
       // would any other field shown in the form; one that inherits keeps
       // inheriting. Only Spoolman spools report the flag (#2908).
       // A remembered tare on a Spoolman create is sent like a chosen one.
-      setCoreWeightTouched((isCopying && spool?.core_weight_is_inherited === false) || (spoolmanMode && rememberedTare));
+      setCoreWeightTouched(
+        (isCopying && spool?.core_weight_is_inherited === false) ||
+        (spoolmanMode && rememberedTare) ||
+        Boolean(prefill && mode === 'create')
+      );
       tareFromMemory.current = spoolmanMode && rememberedTare;
-      setLocationIdTouched(false);
+      setLocationIdTouched(Boolean(prefill && mode === 'create' && prefill.location_id != null));
       setSupplierLinksTouched(false);
       setPrinterProfilesTouched(false);
       setPrefilledFromDefault(false);
@@ -671,7 +706,7 @@ export function SpoolFormModal({
       awaitingRemembered.current = null;
       tareFromMemory.current = false;
     }
-  }, [isOpen, spool, mode, isCopying, isEditing, isCreating, spoolmanMode]);
+  }, [isOpen, spool, mode, isCopying, isEditing, isCreating, spoolmanMode, prefill]);
 
   // Prefill the nozzle range from the chosen preset (#3769). Only for a preset
   // picked in this dialog, or a new spool's remembered or default one: the
@@ -1678,33 +1713,45 @@ export function SpoolFormModal({
             "Copy Spool" title. The whole row is the switch: the label is far
             from the knob on a wide dialog, and clicking it should work. */}
         {mode === 'create' && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={quickAdd}
-            onClick={() => {
-              setQuickAdd(!quickAdd);
-              if (!quickAdd) setActiveTab('filament');
-            }}
-            className="flex w-full items-center justify-between px-4 py-2 border-b border-bambu-dark-tertiary flex-shrink-0 text-left hover:bg-bambu-dark-tertiary/40 transition-colors"
-          >
-            <span className="flex items-center gap-2">
-              <Zap className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span className="text-sm text-white">{t('inventory.quickAdd')}</span>
-            </span>
-            <span
-              aria-hidden="true"
-              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                quickAdd ? 'bg-bambu-green' : 'bg-bambu-dark-tertiary'
-              }`}
+          <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-bambu-dark-tertiary flex-shrink-0">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={quickAdd}
+              onClick={() => {
+                setQuickAdd(!quickAdd);
+                if (!quickAdd) setActiveTab('filament');
+              }}
+              className="flex flex-1 items-center justify-between text-left hover:bg-bambu-dark-tertiary/40 rounded px-1 py-0.5 transition-colors"
             >
+              <span className="flex items-center gap-2">
+                <Zap className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <span className="text-sm text-white">{t('inventory.quickAdd')}</span>
+              </span>
               <span
-                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                  quickAdd ? 'translate-x-4' : 'translate-x-0.5'
+                aria-hidden="true"
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                  quickAdd ? 'bg-bambu-green' : 'bg-bambu-dark-tertiary'
                 }`}
-              />
-            </span>
-          </button>
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    quickAdd ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+            {onOpenBambuScanner && (
+              <button
+                type="button"
+                onClick={onOpenBambuScanner}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-bambu-green/15 border border-bambu-green/40 text-xs font-medium text-bambu-green hover:bg-bambu-green/25 transition-colors"
+              >
+                <Barcode className="w-3.5 h-3.5" />
+                {t('inventory.bambuScan.scanButton', 'Scan Bambu Filament')}
+              </button>
+            )}
+          </div>
         )}
 
         {/* Print a label per new spool (#3612); only with a label printer set up
