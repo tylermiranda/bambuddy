@@ -374,7 +374,7 @@ export function PrintModal({
     return {};
   });
 
-  // Per-slot force color match flags. Default is false (opt-in).
+  // Per-slot force color match flags. Default is true (opt-out).
   const [forceColorMatch, setForceColorMatch] = useState<Record<number, boolean>>(() => {
     if (mode === 'edit-queue-item' && queueItem?.filament_overrides) {
       const flags: Record<number, boolean> = {};
@@ -1548,7 +1548,7 @@ export function PrintModal({
       if (reqs?.filaments) {
         for (const req of reqs.filaments) {
           const userOverride = filamentOverrides[req.slot_id];
-          const isForceColor = forceColorMatch[req.slot_id] ?? false;
+          const isForceColor = forceColorMatch[req.slot_id] ?? true;
           const effectiveType = userOverride?.type ?? req.type;
           const effectiveColor = userOverride?.color ?? req.color;
 
@@ -1572,7 +1572,7 @@ export function PrintModal({
         // Fallback: no filament requirements data — only include explicit user overrides
         for (const [slotId, { type, color, tray_info_idx, fromInventory, colorName: ownName }] of Object.entries(filamentOverrides)) {
           const id = parseInt(slotId, 10);
-          const isForceColor = forceColorMatch[id] ?? false;
+          const isForceColor = forceColorMatch[id] ?? true;
           const variant = tray_info_idx
             ? { tray_info_idx }
             : fromInventory
@@ -2180,7 +2180,7 @@ export function PrintModal({
       const ticksSaved = assignmentMode === 'model' || selectedPrinters.length === 1;
       return (reqs?.filaments ?? []).flatMap((req) => {
         const swap = filamentOverrides[req.slot_id];
-        const forced = forceColorMatch[req.slot_id] ?? false;
+        const forced = forceColorMatch[req.slot_id] ?? true;
         if (!swap && !(forced && ticksSaved)) return [];
         const filament = { type: swap?.type ?? req.type, color: swap?.color ?? req.color };
         const kept = stored.get(req.slot_id);
