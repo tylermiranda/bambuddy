@@ -334,6 +334,14 @@ export function AddNotificationModal({ provider, onClose }: AddNotificationModal
             help: t('notifications.notifyTimeSensitiveHelp'),
           },
           {
+            key: 'live_activity_mode', label: t('notifications.notifyLayoutMode'), type: 'select', required: false, advanced: true,
+            options: [
+              { value: 'classic', label: t('notifications.notifyLayoutClassic') },
+              { value: 'native', label: t('notifications.notifyLayoutNative') },
+            ],
+            help: t('notifications.notifyLayoutModeHelp'),
+          },
+          {
             key: 'live_activity_privacy', label: t('notifications.notifyPrivacy'), type: 'select', required: false, advanced: true,
             options: [{ value: 'false', label: t('common.no') }, { value: 'true', label: t('common.yes') }],
             help: t('notifications.notifyPrivacyHelp'),

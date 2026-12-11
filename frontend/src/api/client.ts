@@ -3912,6 +3912,8 @@ export interface NotifyConfig {
   group_type?: string;
   live_activities?: boolean;
   lock_screen_widgets?: boolean;
+  live_activity_mode?: 'classic' | 'native';
+  live_activity_timezone?: string;
   live_activity_privacy?: boolean;
   live_activity_stage?: boolean;
   live_activity_style?: 'bar' | 'segments' | 'none';

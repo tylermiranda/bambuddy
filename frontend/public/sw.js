@@ -1,6 +1,6 @@
 // Bambuddy Service Worker
-const CACHE_NAME = 'mirandaprint-v35';
-const STATIC_CACHE = 'mirandaprint-static-v31';
+const CACHE_NAME = 'mirandaprint-v36';
+const STATIC_CACHE = 'mirandaprint-static-v32';
 
 // Static assets to cache on install
 const STATIC_ASSETS = [

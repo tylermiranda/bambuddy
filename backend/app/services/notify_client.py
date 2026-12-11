@@ -87,6 +87,18 @@ def notify_credentials(config: dict) -> tuple[str, str]:
     button = config.get("live_activity_button_url")
     if button and len(button) > 512:
         raise NotifyError("Notify! dashboard URL must be at most 512 characters")
+    if config.get("live_activity_mode") not in (None, "", "classic", "native"):
+        raise NotifyError("Notify! layout mode must be classic or native")
+    tz_name = config.get("live_activity_timezone")
+    if tz_name:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        if not isinstance(tz_name, str) or len(tz_name) > 64 or "\x00" in tz_name:
+            raise NotifyError("Notify! timezone must be a valid IANA timezone name")
+        try:
+            ZoneInfo(tz_name.strip())
+        except ZoneInfoNotFoundError:
+            raise NotifyError("Notify! timezone must be a valid IANA timezone name") from None
     if config.get("live_activity_style") not in (None, "", "bar", "segments", "none"):
         raise NotifyError("Notify! progress style must be bar, segments, or none")
     tint = config.get("live_activity_tint")
