@@ -894,3 +894,92 @@ async def test_boot_cleans_disabled_activity_without_printer_queries_or_pruning(
     finally:
         await restarted.close()
         event.remove(engine.sync_engine, "before_cursor_execute", record)
+
+
+def test_native_layout_formats_job_title_clock_eta_and_semantic_tints(monkeypatch):
+    monkeypatch.setattr(module, "_now", lambda: datetime(2026, 12, 11, 1, 22))
+    cfg = {
+        "live_activity_mode": "native",
+        "live_activity_timezone": "America/Chicago",
+        "live_activity_button_url": "https://bambu.tylermiranda.com",
+    }
+    snap = PrintSnapshot.from_state(
+        state(
+            subtask_name="Spool_Shelf_1inch_print_profile.gcode.3mf",
+            progress=2,
+            remaining_time=402,
+            layer_num=1,
+            total_layers=168,
+        )
+    )
+    content = snap.content("P2S", cfg)
+    assert content["title"] == "Spool_Shelf_1inch_print_profile"
+    assert content["trailing"] == "2:04 AM"
+    assert content["endsIn"] is None
+    assert content["body"] == "P2S · 2% · 1/168 · 6h 42m left"
+    assert content["tint"] == "#30D158"
+    assert content["metrics"] is None
+    assert content["button"] == {
+        "title": "Open Bambuddy",
+        "url": "https://bambu.tylermiranda.com",
+        "open": True,
+    }
+
+    # Long >=18h job includes weekday prefix
+    long_snap = PrintSnapshot.from_state(state(subtask_name="Helmet.3mf", remaining_time=24 * 60))
+    long_content = long_snap.content("P2S", cfg)
+    assert long_content["trailing"] == "Fri 7:22 PM"
+
+    # Pause and fault shift semantic tint and clear finish time
+    paused = PrintSnapshot.from_state(state(state="PAUSE", progress=85, layer_num=156, total_layers=168)).content("P2S", cfg)
+    assert paused["trailing"] is None
+    assert paused["status"] == "Paused"
+    assert paused["tint"] == "#FF9F0A"
+    assert paused["body"] == "P2S · 85% · 156/168"
+
+    errored = PrintSnapshot.from_state(state(hms_errors=[fault()])).content("P2S", cfg)
+    assert errored["trailing"] is None
+    assert errored["status"] == "Printer error"
+    assert errored["tint"] == "#FF453A"
+    assert errored["body"] == "P2S · Nozzle temperature malfunction"
+
+
+@pytest.mark.asyncio
+async def test_switching_to_native_layout_rolls_over_live_tile_title_and_pins_deadline(setup):
+    service, api, factory, clock = setup
+    clock[0] = datetime(2026, 12, 11, 1, 22)
+    service.observe(1, state(subtask_name="Spool_Shelf.gcode.3mf", remaining_time=402, progress=2, layer_num=1, total_layers=168))
+    await service.tick()
+    assert api.start_activity.call_args.args[2]["title"] == "P1"
+
+    # Switch active provider to Apple Native mode mid-print; old tile ends and fresh job-titled tile starts
+    api.start_activity.return_value = {"activityId": "LA999888"}
+    async with factory() as db:
+        provider = await db.get(NotificationProvider, 1)
+        config = json.loads(provider.config)
+        config.update(live_activity_mode="native", live_activity_timezone="America/Chicago")
+        provider.config = json.dumps(config)
+        await db.commit()
+
+    await service.tick()
+    api.end_activity.assert_awaited_once_with("LA123456", "secret")
+    assert api.start_activity.await_count == 2
+    started = api.start_activity.call_args.args[2]
+    assert started["title"] == "Spool_Shelf"
+    assert started["trailing"] == "2:04 AM"
+    assert started["endsIn"] is None
+
+    # Frozen minute estimate after 90 seconds must not drift 2:04 AM -> 2:05 AM
+    clock[0] += timedelta(seconds=90)
+    await service.tick()
+    updated = api.update_activity.call_args.args[2]
+    assert updated["trailing"] == "2:04 AM"
+    assert updated["endsIn"] is None
+
+    # Completion clears trailing finish time
+    service.print_finished(1, {"subtask_id": "job1", "status": "completed"})
+    await service.tick()
+    ended = api.end_activity.call_args.args[2]
+    assert ended["status"] == "Complete"
+    assert ended["trailing"] is None
+    assert ended["progress"] == 100
