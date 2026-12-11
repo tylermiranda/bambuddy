@@ -13,6 +13,7 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from sqlalchemy import delete, select, update
@@ -31,6 +32,49 @@ _STOPPED = {"ended", "suppressed"}
 _ROLLOVER = {"expired", "overdue", "abandoned"}
 _INTERVAL = 60
 _STARTUP_GRACE = timedelta(minutes=2)
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_JOB_SUFFIXES = (".gcode.3mf", ".3mf", ".gcode")
+
+
+def _clean_job_title(filename: str) -> str:
+    cleaned = (filename or "").replace("\x00", "").strip()
+    lower = cleaned.lower()
+    for suffix in _JOB_SUFFIXES:
+        if lower.endswith(suffix) and len(cleaned) > len(suffix):
+            cleaned = cleaned[: -len(suffix)].strip()
+            break
+    return cleaned[:80]
+
+
+def _format_remaining_short(seconds: int) -> str:
+    hours = seconds // 3600
+    minutes = (seconds // 60) % 60
+    if hours > 0:
+        return f"{hours}h {minutes}m left"
+    return f"{max(1, seconds // 60)}m left"
+
+
+def _format_completion_clock(
+    deadline_utc: datetime,
+    now_utc: datetime | None = None,
+    tz_name: str | None = None,
+) -> str:
+    aware_utc = deadline_utc.replace(tzinfo=timezone.utc)
+    local_dt = None
+    if isinstance(tz_name, str) and tz_name.strip():
+        try:
+            local_dt = aware_utc.astimezone(ZoneInfo(tz_name.strip()))
+        except ZoneInfoNotFoundError:
+            local_dt = None
+    if local_dt is None:
+        local_dt = aware_utc.astimezone()
+    hour12 = local_dt.hour % 12 or 12
+    meridiem = "AM" if local_dt.hour < 12 else "PM"
+    clock = f"{hour12}:{local_dt.minute:02d} {meridiem}"
+    ref_utc = now_utc or _now()
+    if (deadline_utc - ref_utc).total_seconds() >= 18 * 3600:
+        return f"{_WEEKDAYS[local_dt.weekday()]} {clock}"
+    return clock
 
 
 def _now() -> datetime:
@@ -147,35 +191,17 @@ class PrintSnapshot:
             phase = "Filament runout" if runout else "Printer error"
         # Character and UTF-8 limits leave ample room for server-owned fields
         # within Notify's 2048-byte merged-content budget, including emoji names.
+        native = config.get("live_activity_mode") == "native"
+        privacy = config.get("live_activity_privacy") is True
+        printer_title = printer_name.replace("\x00", "")[:80] or "Bambuddy"
         filename = (
             "Print in progress"
-            if config.get("live_activity_privacy") is True
+            if privacy
             else self.filename.replace("\x00", "")[:120]
         )
         layer = f" · Layer {self.layer}/{self.layers}" if self.layers else ""
         progress = 0 if phase == "Preparing" else self.progress
-        content = {
-            "title": printer_name.replace("\x00", "")[:80] or "Bambuddy",
-            "body": self.fault
-            if self.connected and self.fault and self.state in _RUNNING
-            else f"{filename}{layer}"[:170],
-            "symbol": str(config.get("live_activity_symbol") or "printer.fill")[:64],
-            "tint": config.get("live_activity_tint") or "#00AE42",
-            "progress": 100 if phase == "Complete" else progress,
-            "status": phase,
-            "endsIn": self.remaining_seconds
-            if self.connected
-            and not self.fault
-            and self.state in {"RUNNING", "PRINTING"}
-            and 0 < self.remaining_seconds <= 86400
-            else None,
-        }
-        style = config.get("live_activity_style", "bar")
-        content.update(
-            steps=10 if style == "segments" else None, step=int(progress // 10) if style == "segments" else None
-        )
-        if style == "none":
-            content["progress"] = None
+        stage_label = phase
         if (
             config.get("live_activity_stage") is True
             and self.connected
@@ -184,11 +210,93 @@ class PrintSnapshot:
         ):
             from backend.app.services.bambu_mqtt import get_stage_name
 
-            content["status"] = get_stage_name(self.stage)[:40] if self.stage >= 0 else phase
+            stage_label = get_stage_name(self.stage)[:40] if self.stage >= 0 else phase
+
         eta = f"{self.remaining_seconds // 3600}h {(self.remaining_seconds // 60) % 60}m"
-        content["trailing"] = eta if self.remaining_seconds > 86400 and phase == "Printing" else None
-        # The default tile uses the native countdown. Metric chips are opt-in;
-        # send null when disabled so merge-patch clears previously selected chips.
+        if native:
+            clean_job = "" if privacy else _clean_job_title(self.filename)
+            title = clean_job if clean_job and clean_job != "Print" else printer_title
+            printer_short = printer_title[:40]
+            if self.connected and self.fault and self.state in _RUNNING:
+                body = (
+                    f"{printer_short} · {self.fault}"[:170]
+                    if title != printer_title and not privacy
+                    else self.fault[:170]
+                )
+            elif phase == "Preparing":
+                body = f"{printer_short} · {stage_label}"[:170]
+            elif phase == "Printing":
+                parts = [printer_short]
+                if privacy:
+                    parts.append(stage_label)
+                parts.append(f"{progress:.0f}%")
+                if self.layers:
+                    parts.append(f"{self.layer}/{self.layers}")
+                if self.remaining_seconds > 0:
+                    parts.append(_format_remaining_short(self.remaining_seconds))
+                body = " · ".join(parts)[:170]
+            else:
+                parts = [printer_short, f"{progress:.0f}%"]
+                if self.layers:
+                    parts.append(f"{self.layer}/{self.layers}")
+                body = " · ".join(parts)[:170]
+
+            if phase in {"Printer error", "Failed"}:
+                tint = "#FF453A"
+            elif phase in {"Paused", "Filament runout"}:
+                tint = "#FF9F0A"
+            elif phase in {"Printer offline", "Stopped"}:
+                tint = "#8E8E93"
+            else:
+                tint = config.get("live_activity_tint") or "#30D158"
+
+            now_utc = _now()
+            trailing = (
+                _format_completion_clock(
+                    now_utc + timedelta(seconds=self.remaining_seconds),
+                    now_utc,
+                    config.get("live_activity_timezone"),
+                )
+                if self.connected and not self.fault and phase == "Printing" and self.remaining_seconds > 0
+                else None
+            )
+            ends_in = None
+        else:
+            title = printer_title
+            body = (
+                self.fault
+                if self.connected and self.fault and self.state in _RUNNING
+                else f"{filename}{layer}"[:170]
+            )
+            tint = config.get("live_activity_tint") or "#00AE42"
+            ends_in = (
+                self.remaining_seconds
+                if self.connected
+                and not self.fault
+                and self.state in {"RUNNING", "PRINTING"}
+                and 0 < self.remaining_seconds <= 86400
+                else None
+            )
+            trailing = eta if self.remaining_seconds > 86400 and phase == "Printing" else None
+
+        content = {
+            "title": title,
+            "body": body,
+            "symbol": str(config.get("live_activity_symbol") or "printer.fill")[:64],
+            "tint": tint,
+            "progress": 100 if phase == "Complete" else progress,
+            "status": stage_label,
+            "endsIn": ends_in,
+        }
+        style = config.get("live_activity_style", "bar")
+        content.update(
+            steps=10 if style == "segments" else None, step=int(progress // 10) if style == "segments" else None
+        )
+        if style == "none":
+            content["progress"] = None
+        content["trailing"] = trailing
+        # The default tile uses the native countdown (or finish time in native mode).
+        # Metric chips are opt-in; send null when disabled so merge-patch clears them.
         metrics = []
         temperatures = dict(self.temperatures)
         for field in (config.get("live_activity_metrics") or [])[:6]:
@@ -202,7 +310,10 @@ class PrintSnapshot:
             elif field in {"nozzle", "bed", "chamber"} and temperatures.get(field) is not None:
                 label, value, unit = field.title(), f"{temperatures[field]:.0f}", "°C"
             if value is not None:
-                metrics.append({"label": label, "value": value[:16], "unit": unit})
+                chip = {"label": label, "value": value[:16], "unit": unit}
+                if native and field == "progress":
+                    chip["bar"] = "fill"
+                metrics.append(chip)
         content["metrics"] = None if self.fault else metrics or None
         button = _https_url(config.get("live_activity_button_url"))
         content["button"] = (
@@ -472,6 +583,19 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                                 and enabled
                                 and not self._quiet(provider)
                             ),
+                            eta_seconds=(
+                                snapshot.remaining_seconds
+                                if snapshot
+                                and snapshot.connected
+                                and not snapshot.fault
+                                and snapshot.state in {"RUNNING", "PRINTING"}
+                                and snapshot.remaining_seconds > 0
+                                and not (
+                                    snapshot.layer < 1
+                                    and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255})
+                                )
+                                else None
+                            ),
                         )
                 if not enabled or self._quiet(provider):
                     continue
@@ -511,7 +635,24 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                     async with self._session() as db:
                         db.add(row)
                         await db.commit()
-                    await self._sync(row, config, json.loads(row.content), can_start=True)
+                    await self._sync(
+                        row,
+                        config,
+                        json.loads(row.content),
+                        can_start=True,
+                        eta_seconds=(
+                            snapshot.remaining_seconds
+                            if snapshot.connected
+                            and not snapshot.fault
+                            and snapshot.state in {"RUNNING", "PRINTING"}
+                            and snapshot.remaining_seconds > 0
+                            and not (
+                                snapshot.layer < 1
+                                and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255})
+                            )
+                            else None
+                        ),
+                    )
             self._cleanup_pending = any(
                 row.state == "ending" and row.provider_id in {p.id for p in providers} for row in rows
             )
@@ -559,16 +700,19 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
 
         return notification_service._is_in_quiet_hours(provider)
 
-    async def _sync(self, row, config, content, *, can_start):
+    async def _sync(self, row, config, content, *, can_start, eta_seconds: int | None = None):
         if self._retired_row(row):
             return
         now = _now()
-        urgent = json.loads(row.content).get("status") != content.get("status")
+        previous_content = json.loads(row.content)
+        title_changed = bool(row.activity_id and previous_content.get("title") != content.get("title"))
+        urgent = previous_content.get("status") != content.get("status") or title_changed
         if row.next_attempt_at and row.next_attempt_at > now and not (urgent and row.last_sent_at and not row.failures):
             return
         # Store an absolute deadline rather than repeatedly resetting a frozen
         # MQTT minute estimate. Refresh only when that estimate or phase changes.
-        seconds = content.get("endsIn")
+        native = config.get("live_activity_mode") == "native"
+        seconds = eta_seconds if native else content.get("endsIn")
         if seconds is None:
             row.eta_seconds, row.eta_deadline = None, None
         elif seconds != row.eta_seconds or row.eta_deadline is None:
@@ -576,7 +720,18 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
             row.eta_deadline = now + timedelta(seconds=seconds)
         if row.eta_deadline:
             remaining = int((row.eta_deadline - now).total_seconds())
-            content["endsIn"] = remaining if remaining > 0 else None
+            if native:
+                content["endsIn"] = None
+                content["trailing"] = (
+                    _format_completion_clock(row.eta_deadline, now, config.get("live_activity_timezone"))
+                    if remaining > 0
+                    else None
+                )
+            else:
+                content["endsIn"] = remaining if remaining > 0 else None
+        elif native:
+            content["endsIn"] = None
+            content["trailing"] = None
         api = await self._api()
         token = config.get("token", "")
         try:
@@ -597,7 +752,7 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                 else:
                     row.state = state or "active"
                     row.expires_at = _date(remote.get("expiresAt")) or row.expires_at
-                    if can_start and row.expires_at and row.expires_at <= now:
+                    if can_start and ((row.expires_at and row.expires_at <= now) or title_changed):
                         # Poll first: a dismissed tile must never be rolled over.
                         await api.end_activity(row.activity_id, token)
                         row.activity_id = None
@@ -688,12 +843,21 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
 
     async def _end(self, row, config, status):
         content = json.loads(row.content)
+        terminal_status = {"COMPLETED": "Complete", "FINISH": "Complete", "FAILED": "Failed"}.get(status, "Stopped")
         content.update(
-            status={"COMPLETED": "Complete", "FINISH": "Complete", "FAILED": "Failed"}.get(status, "Stopped"),
+            status=terminal_status,
             endsIn=None,
+            trailing=None,
         )
         if status in {"COMPLETED", "FINISH"}:
             content["progress"] = 100
+        if config.get("live_activity_mode") == "native":
+            if terminal_status == "Failed":
+                content["tint"] = "#FF453A"
+            elif terminal_status == "Stopped":
+                content["tint"] = "#8E8E93"
+            else:
+                content["tint"] = config.get("live_activity_tint") or "#30D158"
         # Persist the terminal decision before I/O. A failed end must still
         # finish this exact job after restart or after the next job begins.
         if row.state != "ending":
