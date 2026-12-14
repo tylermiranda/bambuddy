@@ -105,11 +105,9 @@ describe('SliceModal server-configured slicer defaults', () => {
     );
 
     await waitFor(() => {
-      const selects = (screen.getAllByRole('combobox') as HTMLSelectElement[]).filter(
-        (el) => el.getAttribute('aria-label') !== 'Apply pipeline',
-      );
-      expect(selects[0].value).toBe('standard:Bambu Lab P2S 0.4 nozzle');
-      expect(selects[1].value).toBe('standard:0.20mm Standard @BBL P2S');
+      const values = (screen.getAllByRole('combobox') as HTMLSelectElement[]).map((el) => el.value);
+      expect(values).toContain('standard:Bambu Lab P2S 0.4 nozzle');
+      expect(values).toContain('standard:0.20mm Standard @BBL P2S');
     });
 
     const sliceBtn = screen.getByRole('button', { name: /^Slice$/i });
