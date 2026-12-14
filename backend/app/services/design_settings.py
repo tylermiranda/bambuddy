@@ -329,3 +329,165 @@ def _record_changed_keys(zip_bytes: bytes, keys_by_entry: dict[int, list[str]]) 
     except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError, OSError):
         return zip_bytes
     return dst.getvalue()
+
+
+def _read_3mf_project_config(zip_bytes: bytes | None) -> dict[str, Any] | None:
+    if not zip_bytes:
+        return None
+    try:
+        with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
+            if _PROJECT_SETTINGS not in zf.namelist():
+                return None
+            cfg = json.loads(zf.read(_PROJECT_SETTINGS).decode("utf-8"))
+            return cfg if isinstance(cfg, dict) else None
+    except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError, OSError, KeyError):
+        return None
+
+
+def apply_open_frame_process_adhesion_guard(
+    process_json: str,
+    zip_bytes: bytes,
+    *,
+    source_model: str | None,
+    target_model: str | None,
+    declined_keys: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Preserve 0 mm elephant-foot trim when moving an open-frame 3MF onto an enclosed printer.
+
+    Open-frame Bambu presets (A1 / A1 Mini) default ``elefant_foot_compensation``
+    to ``0``, so thin-wall line art and delicate cutouts rely on full first-layer
+    width without listing the key in ``different_settings_to_system``. Enclosed
+    printer presets default to ``0.15 mm`` per side (``0.30 mm`` total undercut),
+    which shaves sub-millimetre walls down to single detached threads.
+    """
+    from backend.app.utils.printer_models import is_open_frame_model
+
+    if not (is_open_frame_model(source_model) and target_model and not is_open_frame_model(target_model)):
+        return process_json
+    if "elefant_foot_compensation" in declined_keys:
+        return process_json
+
+    cfg = _read_3mf_project_config(zip_bytes)
+    if not cfg or "elefant_foot_compensation" not in cfg:
+        return process_json
+    raw_ef = cfg.get("elefant_foot_compensation")
+    if isinstance(raw_ef, list):
+        raw_ef = raw_ef[0] if raw_ef else None
+    try:
+        ef_val = float(str(raw_ef).strip())
+    except (TypeError, ValueError):
+        return process_json
+    if abs(ef_val) > 1e-6:
+        return process_json
+
+    try:
+        process_cfg = json.loads(process_json)
+    except json.JSONDecodeError:
+        return process_json
+    if not isinstance(process_cfg, dict):
+        return process_json
+
+    process_cfg["elefant_foot_compensation"] = "0"
+    logger.info(
+        "Open-frame -> enclosed re-slice (%s -> %s): preserving elefant_foot_compensation=0 from source 3MF",
+        source_model,
+        target_model,
+    )
+    return json.dumps(process_cfg)
+
+
+def _is_pla_slot(profile: dict[str, Any], source_cfg: dict[str, Any] | None, slot_idx: int) -> bool:
+    """Return True if the resolved filament profile (or source 3MF slot) is a PLA variant."""
+    raw_ft = profile.get("filament_type")
+    if isinstance(raw_ft, list) and raw_ft:
+        ft = str(raw_ft[0]).strip().upper()
+        if ft:
+            return ft == "PLA" or ft.startswith("PLA-") or ft.startswith("PLA ")
+    elif isinstance(raw_ft, str) and raw_ft.strip():
+        ft = raw_ft.strip().upper()
+        return ft == "PLA" or ft.startswith("PLA-") or ft.startswith("PLA ")
+
+    for field in ("name", "inherits", "filament_settings_id"):
+        raw_name = profile.get(field)
+        if isinstance(raw_name, list) and raw_name:
+            raw_name = raw_name[0]
+        if isinstance(raw_name, str) and raw_name.strip():
+            upper = raw_name.upper()
+            if "PETG" in upper or "ABS" in upper or "ASA" in upper or "TPU" in upper or "PC" in upper or "PA" in upper:
+                return False
+            if "PLA" in upper:
+                return True
+
+    if source_cfg:
+        src_types = source_cfg.get("filament_type")
+        if isinstance(src_types, list) and slot_idx < len(src_types):
+            sft = str(src_types[slot_idx]).strip().upper()
+            return sft == "PLA" or sft.startswith("PLA-") or sft.startswith("PLA ")
+    return False
+
+
+def apply_enclosed_pla_aux_fan_guard(
+    filament_jsons: list[str],
+    zip_bytes: bytes | None,
+    *,
+    source_model: str | None,
+    target_model: str | None,
+    preset_sources: list[str] | None = None,
+) -> list[str]:
+    """Suppress enclosed-chamber auxiliary side blower on open-frame PLA imports and P2S stock PLA slices.
+
+    Open-frame printers (A1 / A1 Mini) have no chamber-wall auxiliary blower
+    (``additional_cooling_fan_speed = 0``), whereas stock enclosed PLA profiles
+    blast 70% side wind from layer 2, curling thin PLA line art and destabilising
+    small footprints on P2S. Custom ``local`` filament presets keep their user-set
+    values unless crossing from an open-frame source whose own aux fan was 0.
+    """
+    from backend.app.services.filament_setting_overrides import _slot_entries
+    from backend.app.utils.printer_models import _canonical_short_key, is_open_frame_model
+
+    open_to_enclosed = bool(
+        is_open_frame_model(source_model) and target_model and not is_open_frame_model(target_model)
+    )
+    is_p2s_target = _canonical_short_key(target_model) == "P2S"
+    if not (open_to_enclosed or is_p2s_target):
+        return filament_jsons
+
+    source_cfg = _read_3mf_project_config(zip_bytes)
+    src_aux_list = source_cfg.get("additional_cooling_fan_speed") if source_cfg else None
+
+    patched: list[str] = []
+    changed_slots: list[int] = []
+    for idx, raw in enumerate(filament_jsons):
+        p_source = preset_sources[idx] if preset_sources and idx < len(preset_sources) else ""
+        if p_source == "local" and not open_to_enclosed:
+            patched.append(raw)
+            continue
+        try:
+            profile = json.loads(raw)
+        except json.JSONDecodeError:
+            patched.append(raw)
+            continue
+        if not isinstance(profile, dict) or not _is_pla_slot(profile, source_cfg, idx):
+            patched.append(raw)
+            continue
+
+        if open_to_enclosed and isinstance(src_aux_list, list) and idx < len(src_aux_list):
+            try:
+                if float(str(src_aux_list[idx]).strip().rstrip("%")) > 0.0 and not is_p2s_target:
+                    patched.append(raw)
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        profile["additional_cooling_fan_speed"] = _slot_entries(profile, "additional_cooling_fan_speed", "0")
+        changed_slots.append(idx + 1)
+        patched.append(json.dumps(profile))
+
+    if changed_slots:
+        logger.info(
+            "PLA side-blower guard (%s -> %s): set additional_cooling_fan_speed=0%% on slot(s) %s",
+            source_model or "model",
+            target_model,
+            changed_slots,
+        )
+    return patched

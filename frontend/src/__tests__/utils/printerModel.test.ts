@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mapModelCode, supportsNozzleOffsetCali } from '../../utils/printerModel';
+import { mapModelCode, needsCrossLayoutArrange, supportsNozzleOffsetCali } from '../../utils/printerModel';
 
 describe('mapModelCode', () => {
   // A real P1P 3MF carries C11 next to "Bambu Lab P1P"; the X1 Carbon's code
@@ -46,5 +46,21 @@ describe('supportsNozzleOffsetCali (#3886)', () => {
 
   it('a printer reporting two nozzles does', () => {
     expect(supportsNozzleOffsetCali('Unknown', 2)).toBe(true);
+  });
+});
+
+describe('needsCrossLayoutArrange', () => {
+  it('enables auto-arrange across different bed sizes or dual-nozzle classes', () => {
+    expect(needsCrossLayoutArrange('A1 Mini', 'P2S')).toBe(true);
+    expect(needsCrossLayoutArrange('Bambu Lab A1 mini', 'P2S')).toBe(true);
+    expect(needsCrossLayoutArrange('H2C', 'P2S')).toBe(true);
+    expect(needsCrossLayoutArrange('H2S', 'P2S')).toBe(true);
+  });
+
+  it('keeps deliberate layouts on same-bed single-nozzle models', () => {
+    expect(needsCrossLayoutArrange('X1C', 'P2S')).toBe(false);
+    expect(needsCrossLayoutArrange('P1S', 'P2S')).toBe(false);
+    expect(needsCrossLayoutArrange('A1', 'P2S')).toBe(false);
+    expect(needsCrossLayoutArrange(null, 'P2S')).toBe(false);
   });
 });

@@ -64,3 +64,52 @@ export function supportsNozzleOffsetCali(model: string | null | undefined, nozzl
   if (nozzleCount === 2) return true;
   return !!model && NOZZLE_OFFSET_CALI_MODELS.has(model.toUpperCase().replace(/[\s-]/g, ''));
 }
+
+const DUAL_NOZZLE_KEYS = new Set(['H2D', 'H2DPRO', 'O1D', 'O1E', 'O2D', 'H2C', 'O1C', 'O1C2', 'X2D', 'N6']);
+
+const MODEL_BED_SIZE_KEYS: Record<string, string> = {
+  A1MINI: '180x180',
+  A1M: '180x180',
+  A1: '256x256',
+  A2L: '256x256',
+  X1: '256x256',
+  X1CARBON: '256x256',
+  X1C: '256x256',
+  X1E: '256x256',
+  P1P: '256x256',
+  P1S: '256x256',
+  P2S: '256x256',
+  X2D: '256x256',
+  H2D: '350x320',
+  H2DPRO: '350x320',
+  H2DP: '350x320',
+  H2C: '350x320',
+  H2S: '350x320',
+  H3C: '350x320',
+  P3C: '350x320',
+};
+
+function canonicalModelKey(model: string | null | undefined): string {
+  if (!model) return '';
+  const mapped = mapModelCode(model.trim().replace(/^Bambu Lab\s+/i, ''));
+  return mapped.toUpperCase().replace(/[\s-]/g, '');
+}
+
+/**
+ * True when re-slicing a 3MF prepared for `sourceModel` onto `targetModel`
+ * crosses bed dimensions (e.g. A1 Mini 180x180 -> P2S 256x256, or H2C 350x320 -> P2S 256x256)
+ * or dual-nozzle classes, so Auto-arrange should default on to center the plate.
+ */
+export function needsCrossLayoutArrange(
+  sourceModel: string | null | undefined,
+  targetModel: string | null | undefined,
+): boolean {
+  const src = canonicalModelKey(sourceModel);
+  const dst = canonicalModelKey(targetModel);
+  if (!src || !dst || src === dst) return false;
+  if (DUAL_NOZZLE_KEYS.has(src) !== DUAL_NOZZLE_KEYS.has(dst)) return true;
+  const srcBed = MODEL_BED_SIZE_KEYS[src];
+  const dstBed = MODEL_BED_SIZE_KEYS[dst];
+  return Boolean(srcBed && dstBed && srcBed !== dstBed);
+}
+

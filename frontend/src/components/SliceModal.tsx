@@ -62,6 +62,7 @@ import {
   printerProfileModel,
   printersOfModel,
 } from '../utils/sliceLoadedSpools';
+import { needsCrossLayoutArrange } from '../utils/printerModel';
 import {
   defaultNozzleFlows,
   extruderCount,
@@ -296,6 +297,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
   // them — these act on the geometry, whichever config drives the slice.
   const [autoOrient, setAutoOrient] = useState(false);
   const [autoArrange, setAutoArrange] = useState(defaultAutoArrange);
+  const explicitAutoArrange = useRef(defaultAutoArrange);
 
   // #2622: process settings the designer changed away from the stock preset,
   // carried onto the picked process profile so a cross-printer re-slice keeps
@@ -725,6 +727,18 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
   // plates query resolves before the presets query (the latter is gated on
   // it), so these are known by the time the pre-pick effects run.
   const embeddedPrinter = platesQuery.data?.embedded_printer ?? null;
+  const embeddedModel = useMemo(
+    () => printerProfileModel(embeddedPrinter, printerModels, printerParents),
+    [embeddedPrinter, printerModels, printerParents],
+  );
+  const crossLayoutArrangeNeeded = useMemo(
+    () => !useEmbedded && needsCrossLayoutArrange(embeddedModel, profileModel),
+    [useEmbedded, embeddedModel, profileModel],
+  );
+  useEffect(() => {
+    if (explicitAutoArrange.current) return;
+    setAutoArrange(crossLayoutArrangeNeeded);
+  }, [crossLayoutArrangeNeeded]);
   const designOverrides = useMemo<DesignOverride[]>(
     () => platesQuery.data?.design_overrides ?? [],
     [platesQuery.data],
@@ -1194,7 +1208,11 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
       // Sent only when on. The backend defaults both to false, so omitting
       // them keeps the request identical to what older clients send.
       ...(autoOrient ? { auto_orient: true } : {}),
-      ...(autoArrange ? { auto_arrange: true } : {}),
+      ...(autoArrange
+        ? { auto_arrange: true }
+        : crossLayoutArrangeNeeded && explicitAutoArrange.current
+          ? { auto_arrange: false }
+          : {}),
       ...(sendNozzleFlows ? { nozzle_volume_type: nozzleFlows } : {}),
       // Sent only when a side was picked; all Auto is the same as none.
       ...(showNozzleSide && nozzleSides.some((side) => side !== 0)
@@ -1710,7 +1728,10 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
                   <input
                     type="checkbox"
                     checked={autoArrange}
-                    onChange={(e) => setAutoArrange(e.target.checked)}
+                    onChange={(e) => {
+                      explicitAutoArrange.current = true;
+                      setAutoArrange(e.target.checked);
+                    }}
                     disabled={isEnqueuing}
                     className="mt-0.5 cursor-pointer"
                   />

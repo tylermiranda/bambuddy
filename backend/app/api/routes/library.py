@@ -4863,6 +4863,25 @@ async def _run_slicer_with_fallback(
                 request.design_overrides,
             )
 
+        # Open-frame (A1 / A1 Mini) -> enclosed printer transition: preserve 0 mm
+        # elephant-foot compensation before applying explicit user process_overrides
+        # so thin line art keeps its full first-layer ribbon width automatically.
+        from backend.app.services.design_settings import apply_open_frame_process_adhesion_guard
+        from backend.app.services.slicer_3mf_convert import extract_source_printer_model as _extract_src_model
+
+        _early_source_model = _extract_src_model(primary_bytes)
+        _early_target_model = _printer_model_from_profile(presets["printer"])
+        presets["process"] = apply_open_frame_process_adhesion_guard(
+            presets["process"],
+            primary_bytes,
+            source_model=_early_source_model,
+            target_model=_early_target_model,
+            declined_keys=declined_from_file,
+        )
+    else:
+        _early_source_model = None
+        _early_target_model = _printer_model_from_profile(presets["printer"])
+
     # The user's own edits from the slice modal's settings panel. Applied last
     # and for every model type (not just 3MF): unlike the two patches above this
     # doesn't read anything out of the source file, it is what the user typed.
@@ -4870,6 +4889,19 @@ async def _run_slicer_with_fallback(
     # config (#1881) and the designer's tweaks (#2622).
     if request.process_overrides:
         presets["process"] = apply_process_overrides(presets["process"], request.process_overrides)
+
+    # Suppress enclosed 70% auxiliary side blower on open-frame PLA imports and
+    # P2S stock PLA profiles so side-fan wind does not peel delicate first layers.
+    if not (request.use_embedded_settings and is_3mf):
+        from backend.app.services.design_settings import apply_enclosed_pla_aux_fan_guard
+
+        filament_jsons = apply_enclosed_pla_aux_fan_guard(
+            filament_jsons,
+            primary_bytes if is_3mf else None,
+            source_model=_early_source_model,
+            target_model=_early_target_model,
+            preset_sources=[ref.source for ref in request.filament_presets if ref is not None],
+        )
 
     # The filament side of the two layers above (#3878), per slot, in the same
     # order: the picked preset, the file's values for the keys picked
@@ -5010,6 +5042,7 @@ async def _run_slicer_with_fallback(
     # orthogonal so this decision doesn't interact with the #1337 build-
     # plate override.
     cross_class_arrange = False
+    cross_bed_arrange = False
     # Also read by the embedded-settings fallback below (#3535).
     source_model: str | None = None
     target_model: str | None = None
@@ -5017,24 +5050,43 @@ async def _run_slicer_with_fallback(
         from backend.app.services.slicer_3mf_convert import (
             extract_source_printer_model,
         )
-        from backend.app.utils.printer_models import is_dual_nozzle_model
+        from backend.app.utils.printer_models import (
+            is_dual_nozzle_model,
+            model_bed_size,
+            needs_cross_layout_arrange,
+        )
 
         source_model = extract_source_printer_model(primary_bytes)
         target_model = await _resolve_target_printer_model(db, user, request)
-        if source_model and target_model and is_dual_nozzle_model(source_model) != is_dual_nozzle_model(target_model):
-            logger.info(
-                "Cross-nozzle-class re-slice (%s -> %s): enabling --arrange so BS reconciles "
-                "the embedded project layout against the target printer",
-                source_model,
-                target_model,
-            )
-            cross_class_arrange = True
+        if source_model and target_model:
+            if is_dual_nozzle_model(source_model) != is_dual_nozzle_model(target_model):
+                logger.info(
+                    "Cross-nozzle-class re-slice (%s -> %s): enabling --arrange so BS reconciles "
+                    "the embedded project layout against the target printer",
+                    source_model,
+                    target_model,
+                )
+                cross_class_arrange = True
+            elif needs_cross_layout_arrange(source_model, target_model):
+                explicit_opt_out = "auto_arrange" in request.model_fields_set and not request.auto_arrange
+                if not explicit_opt_out:
+                    logger.info(
+                        "Cross-bed-size re-slice (%s %s -> %s %s): auto-enabling --arrange to center "
+                        "objects onto target build plate",
+                        source_model,
+                        model_bed_size(source_model),
+                        target_model,
+                        model_bed_size(target_model),
+                    )
+                    cross_bed_arrange = True
 
     # #2548: the user can also ask for either layout pass per-slice. Arrange
     # is a union with the cross-class decision above — a user opt-out must
     # not be able to switch off the flag that keeps a class-crossing slice
-    # from crashing — while orient is user-driven only.
-    arrange_flag = cross_class_arrange or request.auto_arrange
+    # from crashing — while cross-bed centering defaults on unless explicitly
+    # opted out (`auto_arrange=False`), and orient is user-driven only.
+    auto_layout_arrange = cross_class_arrange or cross_bed_arrange
+    arrange_flag = auto_layout_arrange or request.auto_arrange
     orient_flag = request.auto_orient
     # When this slice is dispatcher-tracked, generate a request_id so
     # the sidecar publishes progress under it, and wire a callback that
@@ -5330,7 +5382,7 @@ async def _run_slicer_with_fallback(
     # while the object's own position slices and prints (#3945). That slice
     # is retried as laid out. An arrange the user asked for is theirs, so its
     # failure is reported.
-    arrange_forced = cross_class_arrange and not request.auto_arrange
+    arrange_forced = auto_layout_arrange and not request.auto_arrange
 
     async def _keep_layout_if_arrange_fails(slice_call, **kwargs):
         try:

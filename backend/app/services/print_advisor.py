@@ -589,6 +589,14 @@ def _assess_gcode_internal(
     layer_has_dissimilar_contact = False
     layer_overhang_low_fan = False
     layer_infill_time = 0.0
+    layer_part_area_mm2 = 0.0
+    layer_solid_area_mm2 = 0.0
+    l0_part_area_mm2 = 0.0
+    l0_solid_area_mm2 = 0.0
+    l1_part_area_mm2 = 0.0
+    max_upper_part_area_mm2 = 0.0
+    l0_retractions = 0
+    early_aux_fan_pwm = 0
     upper_fast_moves = False
 
     layers_out: list[LayerThermalPoint] = []
@@ -603,11 +611,22 @@ def _assess_gcode_internal(
         nonlocal layer_ow_dist_by_mat, layer_mat_ext_time, layer_fan_sum, layer_ext_time
         nonlocal layer_cell_tqis, layer_same_mat_tqis, layer_part_mat_ids, prev_layer_part_mat_ids
         nonlocal layer_has_dissimilar_contact, layer_overhang_low_fan, layer_infill_time, fast_savings_s
+        nonlocal layer_part_area_mm2, layer_solid_area_mm2
+        nonlocal l0_part_area_mm2, l0_solid_area_mm2, l1_part_area_mm2, max_upper_part_area_mm2
         nonlocal prev_layer_cell_t, cur_layer_cell_t, prev_layer_cell_mat, cur_layer_cell_mat
 
         if not layer_has_extrusion:
             layer_start_t = t_now
             return
+
+        if layer_idx == 0:
+            l0_part_area_mm2 = layer_part_area_mm2
+            l0_solid_area_mm2 = layer_solid_area_mm2
+        elif layer_idx == 1:
+            l1_part_area_mm2 = layer_part_area_mm2
+        else:
+            if layer_part_area_mm2 > max_upper_part_area_mm2:
+                max_upper_part_area_mm2 = layer_part_area_mm2
 
         dur = max(t_now - layer_start_t, 0.01)
         mean_fan_pct = int(round((layer_fan_sum / max(layer_ext_time, 1e-4)) * 100.0 / 255.0))
@@ -698,6 +717,8 @@ def _assess_gcode_internal(
         layer_has_dissimilar_contact = False
         layer_overhang_low_fan = False
         layer_infill_time = 0.0
+        layer_part_area_mm2 = 0.0
+        layer_solid_area_mm2 = 0.0
 
     for raw in gcode_text.splitlines():
         if not raw:
@@ -839,6 +860,16 @@ def _assess_gcode_internal(
                     l0_max_y = max(l0_max_y, y, ty, my)
 
                 layer_h = max(0.06, min(0.60, layer_z - prev_layer_z if layer_z > prev_layer_z else 0.20))
+                is_brim_or_skirt_move = (
+                    "skirt" in cur_feature or "brim" in cur_feature or "raft" in cur_feature
+                )
+                if not is_wipe_tower and not is_brim_or_skirt_move:
+                    seg_area_mm2 = (de * FILAMENT_AREA_MM2) / layer_h
+                    layer_part_area_mm2 += seg_area_mm2
+                    if "bottom" in cur_feature or "solid" in cur_feature:
+                        layer_solid_area_mm2 += seg_area_mm2
+                    if layer_idx <= 1 and aux_fan_pwm > early_aux_fan_pwm:
+                        early_aux_fan_pwm = aux_fan_pwm
                 flow = (de * FILAMENT_AREA_MM2) / max(dt, 1e-4)
                 flow_ratio = flow / max(active_prof.max_flow_mm3s, 0.1)
                 if flow > layer_max_flow:
@@ -912,6 +943,8 @@ def _assess_gcode_internal(
                                     layer_same_mat_tqis.append(cell_tqi)
                         cur_layer_cell_t[cx, cy] = t_now + dt
                         cur_layer_cell_mat[cx, cy] = active_mat_id
+            elif de < -0.05 and layer_idx <= 1:
+                l0_retractions += 1
             elif tz > 40.0 and speed_mms > 200.0 and dist > 5.0:
                 upper_fast_moves = True
 
@@ -1068,6 +1101,70 @@ def _assess_gcode_internal(
         )
         recs["brim_type"] = "outer_only"
         recs["brim_width"] = 6
+
+    # First-layer bed grip checks:
+    # 1. Pinpoint / top-heavy upright contact (e.g. flat part auto-oriented onto sharp tips)
+    # 2. Thin open-ribbon line art undercut on Layer 1 by elephant-foot shrink & side-fan wind
+    upper_ref_area = max(max_upper_part_area_mm2, l1_part_area_mm2)
+    upper_expansion = upper_ref_area / max(l0_part_area_mm2, 0.1)
+    l0_solid_share = l0_solid_area_mm2 / max(l0_part_area_mm2, 0.1)
+    l1_overhang_ratio = l1_part_area_mm2 / max(l0_part_area_mm2, 0.1)
+
+    if (
+        total_layers >= 6
+        and upper_ref_area >= 15.0
+        and ((l0_part_area_mm2 < 6.0 and upper_expansion >= 3.0) or (l0_part_area_mm2 < 25.0 and upper_expansion >= 4.5))
+    ):
+        pin_sev = "critical" if (l0_part_area_mm2 < 6.0 and upper_expansion >= 6.0) else "warning"
+        if layers_out and "weak_first_layer_grip" not in layers_out[0].risk_flags:
+            layers_out[0].risk_flags.append("weak_first_layer_grip")
+        findings.append(
+            AdvisorFinding(
+                code="weak_first_layer_grip",
+                severity=pin_sev,
+                title=f"Pinpoint first-layer bed grip ({l0_part_area_mm2:.1f} mm² supporting {upper_ref_area:.1f} mm² above)",
+                detail=(
+                    f"Layer 1 anchors the model on only {l0_part_area_mm2:.1f} mm² of part contact while upper layers "
+                    f"flare {upper_expansion:.1f}x wider ({upper_ref_area:.1f} mm² across {total_layers} layers), "
+                    "risking nozzle knock-off and spaghetti mid-print."
+                ),
+                layer_start=0,
+                layer_end=min(2, max(0, total_layers - 1)),
+                slicer_fix="Lay the flat face flush on the bed (turn Auto-orient OFF) or add supports and a 0 mm-gap brim.",
+            )
+        )
+        recs["brim_type"] = "outer_only"
+        recs["brim_object_gap"] = 0
+    elif (
+        total_layers >= 3
+        and not saw_brim_or_skirt
+        and l0_part_area_mm2 >= 15.0
+        and l0_solid_share < 0.15
+        and l1_overhang_ratio >= 1.10
+        and (l0_retractions >= 80 or early_aux_fan_pwm >= 76)
+    ):
+        undercut_pct = int(round((l1_overhang_ratio - 1.0) * 100.0))
+        aux_pct = int(round((early_aux_fan_pwm / 255.0) * 100.0))
+        if layers_out and "weak_first_layer_grip" not in layers_out[0].risk_flags:
+            layers_out[0].risk_flags.append("weak_first_layer_grip")
+        findings.append(
+            AdvisorFinding(
+                code="weak_first_layer_grip",
+                severity="warning",
+                title=f"Thin line-art first layer undercut ({undercut_pct}% narrower than Layer 2 without brim)",
+                detail=(
+                    f"Layer 1 has almost no solid anchor pads ({l0_solid_share * 100.0:.0f}% solid bottom) and is "
+                    f"shaved {undercut_pct}% narrower than Layer 2 across {l0_retractions} early retractions"
+                    + (f" with {aux_pct}% side auxiliary fan wind" if aux_pct > 0 else "")
+                    + ", risking first-layer peel and nozzle blobbing."
+                ),
+                layer_start=0,
+                layer_end=min(1, max(0, total_layers - 1)),
+                slicer_fix="Set Elephant-foot compensation to 0 mm, Auxiliary cooling fan to 0%, and center on a soap-washed plate.",
+            )
+        )
+        recs["elefant_foot_compensation"] = 0
+        recs["additional_cooling_fan_speed"] = "0%"
 
     if len(gloss_jump_layers) >= 5:
         has_gloss_sensitive = any(m in ("PLA-SILK", "PETG") for m in used_mat_names)
