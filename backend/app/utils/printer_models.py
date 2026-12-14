@@ -585,6 +585,76 @@ GCODE_COMPAT_FAMILIES = (frozenset(["X1", "X1C", "X1E", "P1P", "P1S"]),)
 # Bare names the maps above only know with the "Bambu Lab " prefix.
 _GCODE_MODEL_ALIASES = {"X1CARBON": "X1C", "A1M": "A1MINI"}
 
+# Canonical XY build-plate dimensions (mm) by normalized model key. Used to
+# auto-center/arrange 3MFs prepared for a smaller (A1 Mini 180x180) or larger
+# (H2/H3/P3 350x320) plate onto the target printer's bed without manual flags.
+MODEL_BED_SIZE_MM: dict[str, tuple[int, int]] = {
+    "A1MINI": (180, 180),
+    "A1": (256, 256),
+    "A2L": (256, 256),
+    "X1": (256, 256),
+    "X1C": (256, 256),
+    "X1E": (256, 256),
+    "P1P": (256, 256),
+    "P1S": (256, 256),
+    "P2S": (256, 256),
+    "X2D": (256, 256),
+    "H2D": (350, 320),
+    "H2DPRO": (350, 320),
+    "H2C": (350, 320),
+    "H2S": (350, 320),
+    "H3C": (350, 320),
+    "P3C": (350, 320),
+}
+
+# Open-frame models without an enclosed chamber or chamber-wall auxiliary blower.
+# 3MFs authored for these models assume 0% side-wall auxiliary fan and often rely
+# on stock 0 mm elephant-foot trim; re-slicing them onto an enclosed printer
+# (e.g. P2S) needs enclosure-transition adhesion guards.
+OPEN_FRAME_MODELS = frozenset(["A1", "A1MINI", "A2L", "P1P"])
+
+
+def _canonical_short_key(model: str | None) -> str:
+    """Resolve any display name, short code, or SSDP model_id to an uppercase key."""
+    if not model or not isinstance(model, str):
+        return ""
+    stripped = model.strip()
+    if not stripped:
+        return ""
+    resolved = PRINTER_MODEL_ID_MAP.get(stripped, stripped)
+    resolved = normalize_printer_model(resolved) or resolved
+    key = resolved.upper().replace(" ", "").replace("-", "")
+    return _GCODE_MODEL_ALIASES.get(key, key)
+
+
+def model_bed_size(model: str | None) -> tuple[int, int] | None:
+    """Return ``(width_mm, depth_mm)`` for a known Bambu printer model, else ``None``."""
+    return MODEL_BED_SIZE_MM.get(_canonical_short_key(model))
+
+
+def is_open_frame_model(model: str | None) -> bool:
+    """Return True if the printer is an open-frame model without a chamber auxiliary blower."""
+    key = _canonical_short_key(model)
+    return bool(key) and key in OPEN_FRAME_MODELS
+
+
+def needs_cross_layout_arrange(source_model: str | None, target_model: str | None) -> bool:
+    """Return True when re-slicing from ``source_model`` to ``target_model`` requires ``--arrange``.
+
+    Covers both dual-nozzle class crossings (#1493) and bed-dimension mismatches
+    (e.g. A1 Mini 180x180 -> P2S 256x256, or H2S/H2C 350x320 -> P2S 256x256) so
+    parts do not land off-bed or stranded in the front-left auxiliary-fan blast zone.
+    """
+    if not source_model or not target_model:
+        return False
+    if is_dual_nozzle_model(source_model) != is_dual_nozzle_model(target_model):
+        return True
+    src_bed = model_bed_size(source_model)
+    dst_bed = model_bed_size(target_model)
+    if src_bed is not None and dst_bed is not None and src_bed != dst_bed:
+        return True
+    return False
+
 
 def is_gcode_compatible(sliced_for_model: str | None, target_model: str | None) -> bool:
     """Return True when G-code sliced for one model may be dispatched to the other.

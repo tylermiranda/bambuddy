@@ -367,3 +367,92 @@ class TestHasRemoteStorageToggle:
         assert has_remote_storage_toggle("BrandNewModel2027") is True
         assert has_remote_storage_toggle(None) is True
         assert has_remote_storage_toggle("") is True
+
+
+class TestCrossLayoutAndOpenFrameGuards:
+    """Cross-bed auto-arrange and open-frame -> enclosed PLA adhesion guards."""
+
+    def test_bed_sizes_and_cross_layout_arrange(self):
+        from backend.app.utils.printer_models import (
+            is_open_frame_model,
+            model_bed_size,
+            needs_cross_layout_arrange,
+        )
+
+        assert model_bed_size("A1 Mini") == (180, 180)
+        assert model_bed_size("Bambu Lab A1 mini") == (180, 180)
+        assert model_bed_size("P2S") == (256, 256)
+        assert model_bed_size("H2C") == (350, 320)
+
+        # Cross-bed single-nozzle (A1 Mini 180x180 -> P2S 256x256, H2S 350x320 -> P2S 256x256)
+        assert needs_cross_layout_arrange("A1 Mini", "P2S") is True
+        assert needs_cross_layout_arrange("H2S", "P2S") is True
+        # Cross-nozzle-class + cross-bed (H2C -> P2S)
+        assert needs_cross_layout_arrange("H2C", "P2S") is True
+        # Same bed size & nozzle class (X1C / P1S / A1 -> P2S) preserves deliberate layout
+        assert needs_cross_layout_arrange("X1C", "P2S") is False
+        assert needs_cross_layout_arrange("A1", "P2S") is False
+
+        assert is_open_frame_model("A1 Mini") is True
+        assert is_open_frame_model("A1") is True
+        assert is_open_frame_model("P2S") is False
+        assert is_open_frame_model("X1C") is False
+
+    def test_open_frame_to_enclosed_pla_guards(self):
+        import io
+        import json
+        import zipfile
+
+        from backend.app.services.design_settings import (
+            apply_enclosed_pla_aux_fan_guard,
+            apply_open_frame_process_adhesion_guard,
+        )
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "Metadata/project_settings.config",
+                json.dumps(
+                    {
+                        "printer_model": "Bambu Lab A1 mini",
+                        "elefant_foot_compensation": "0",
+                        "filament_type": ["PLA", "PETG"],
+                        "additional_cooling_fan_speed": ["0", "0"],
+                    }
+                ),
+            )
+        raw_3mf = buf.getvalue()
+
+        proc_in = json.dumps({"name": "0.20mm Standard @BBL P2S", "elefant_foot_compensation": "0.15"})
+        proc_out = json.loads(
+            apply_open_frame_process_adhesion_guard(
+                proc_in, raw_3mf, source_model="A1 Mini", target_model="P2S"
+            )
+        )
+        assert proc_out["elefant_foot_compensation"] == "0"
+
+        # Same-enclosure X1C -> P2S leaves process preset elephant-foot untouched
+        unchanged = json.loads(
+            apply_open_frame_process_adhesion_guard(
+                proc_in, raw_3mf, source_model="X1C", target_model="P2S"
+            )
+        )
+        assert unchanged["elefant_foot_compensation"] == "0.15"
+
+        fil_in = [
+            json.dumps({"name": "Bambu PLA Basic @BBL P2S", "filament_type": ["PLA"], "additional_cooling_fan_speed": ["70"]}),
+            json.dumps({"name": "Bambu PETG Basic @BBL P2S", "filament_type": ["PETG"], "additional_cooling_fan_speed": ["40"]}),
+        ]
+        fil_out = [
+            json.loads(raw)
+            for raw in apply_enclosed_pla_aux_fan_guard(
+                fil_in,
+                raw_3mf,
+                source_model="A1 Mini",
+                target_model="P2S",
+                preset_sources=["cloud", "cloud"],
+            )
+        ]
+        assert fil_out[0]["additional_cooling_fan_speed"] == ["0"]
+        assert fil_out[1]["additional_cooling_fan_speed"] == ["40"]
+

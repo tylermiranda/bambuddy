@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedPreset, UnifiedPresetsBySlot, UnifiedPresetsResponse } from '../../api/client';
-import { pickFilamentForSlot } from '../../utils/slicePresetPicker';
+import { pickFilamentForSlot, pickProcessDefault } from '../../utils/slicePresetPicker';
 import { buildCompatibilityIndex } from '../../utils/slicerPrinterMatch';
 
 // #3234 made the sidecar list every filament the slicer ships and resolve the
@@ -53,5 +53,56 @@ describe('pickFilamentForSlot — no preset of the plate material (#3234)', () =
       standard: [{ name: 'Bambu ABS @BBL A1', filament_type: 'ABS', compatible_printers: [A1] }],
     });
     expect(pick(by, 'XYZ')).toBe('Bambu ABS @BBL A1');
+  });
+});
+
+describe('pickProcessDefault — cross-printer layer-height matching', () => {
+  const p2sIndex = buildCompatibilityIndex({
+    'Bambu Lab P2S': 'P2S',
+    'Bambu Lab H2C': 'H2C',
+    'Bambu Lab A1 mini': 'A1 Mini',
+    'Bambu Lab X1 Carbon': 'X1C',
+  });
+  const P2S = 'Bambu Lab P2S 0.4 nozzle';
+
+  function procTiers(names: string[]): UnifiedPresetsResponse {
+    return {
+      local: empty(),
+      orca_cloud: empty(),
+      cloud: {
+        ...empty(),
+        process: names.map((name) => ({ id: name, name, source: 'cloud' as const })),
+      },
+      standard: empty(),
+      cloud_status: 'ok',
+      orca_cloud_status: 'ok',
+    } as UnifiedPresetsResponse;
+  }
+
+  it('maps 0.08mm High Quality @BBL H2C to 0.08mm High Quality @BBL P2S instead of fallback 0.20mm', () => {
+    const by = procTiers([
+      '0.08mm High Quality @BBL P2S',
+      '0.12mm High Quality @BBL P2S',
+      '0.20mm Standard @BBL P2S',
+      '0.20mm Strength @BBL P2S',
+    ]);
+    expect(
+      pickProcessDefault(by, P2S, p2sIndex, '0.08mm High Quality @BBL H2C', '0.20mm Standard @BBL P2S')?.id,
+    ).toBe('0.08mm High Quality @BBL P2S');
+  });
+
+  it('maps 0.20mm Strength @BBL X1C to 0.20mm Strength @BBL P2S while generic 0.20mm Standard honours fallback', () => {
+    const by = procTiers([
+      '0.08mm High Quality @BBL P2S',
+      '0.20mm High Quality @BBL P2S',
+      '0.20mm Standard @BBL P2S',
+      '0.20mm Strength @BBL P2S',
+    ]);
+    expect(
+      pickProcessDefault(by, P2S, p2sIndex, '0.20mm Strength @BBL X1C', '0.20mm Standard @BBL P2S')?.id,
+    ).toBe('0.20mm Strength @BBL P2S');
+    expect(
+      pickProcessDefault(by, P2S, p2sIndex, '0.20mm Standard @BBL A1M', '0.20mm High Quality @BBL P2S')?.id,
+    ).toBe('0.20mm High Quality @BBL P2S');
   });
 });

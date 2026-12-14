@@ -97,16 +97,10 @@ export function findPresetByName(
 
 // Process default: honour the process preset the 3MF was prepared with
 // (preferredName) when it's available and not incompatible with the selected
-// printer; otherwise the first preset compatible with the printer in tier
-// order, then the first whose compatibility is merely unknown, then plain
-// priority. Keeps the pre-pick honest with both the embedded config and the
-// printer filter instead of blindly taking list[0] (#1325).
-//
-// A file prepared for another printer names that printer's process, which
-// does not fit (#4085): "0.16mm High Quality @BBL X1C" on an H3C. Its
-// equivalent comes first then, the same name for this printer
-// ("0.16mm High Quality @BBL H3C"), and else the preset nearest the file's
-// layer height. Only without a file process is it the one nearest 0.20 mm.
+// printer; when preferredName belongs to a different printer model (e.g.
+// "0.08mm High Quality @BBL H2C" on a P2S), match the target printer's sibling
+// process preset with the same layer height and quality intent (#4085), before
+// falling back to fallbackDefaultName or 0.20mm Standard (#1325).
 export function pickProcessDefault(
   by: UnifiedPresetsResponse,
   printerName: string | null,
@@ -114,12 +108,24 @@ export function pickProcessDefault(
   preferredName?: string | null,
   fallbackDefaultName?: string | null,
 ): PresetRef | null {
-  for (const candidateName of [preferredName, fallbackDefaultName]) {
-    const preferred = findPresetByName(by, 'process', candidateName);
-    if (preferred) {
-      const p = findPreset(by, preferred, 'process');
+  if (preferredName) {
+    const exact = findPresetByName(by, 'process', preferredName);
+    if (exact) {
+      const p = findPreset(by, exact, 'process');
       if (p && presetCompatibility(p, 'process', printerName, compatIndex) !== 'mismatch') {
-        return preferred;
+        return exact;
+      }
+    }
+    const crossMatched = findCrossPrinterProcessMatch(by, printerName, compatIndex, preferredName, fallbackDefaultName);
+    if (crossMatched) return crossMatched;
+  }
+
+  if (fallbackDefaultName) {
+    const fallback = findPresetByName(by, 'process', fallbackDefaultName);
+    if (fallback) {
+      const p = findPreset(by, fallback, 'process');
+      if (p && presetCompatibility(p, 'process', printerName, compatIndex) !== 'mismatch') {
+        return fallback;
       }
     }
   }
@@ -168,6 +174,70 @@ function layerHeightOf(name: string | null | undefined): number | null {
   const match = name ? PROCESS_LAYER_HEIGHT.exec(name) : null;
   const height = match ? Number.parseFloat(match[1]) : Number.NaN;
   return Number.isFinite(height) && height > 0 ? height : null;
+}
+
+function parseProcessIntent(name: string): { height: number; descriptor: string } | null {
+  const match = PROCESS_LAYER_HEIGHT.exec(name);
+  if (!match) return null;
+  const height = Number.parseFloat(match[1]);
+  if (!Number.isFinite(height) || height <= 0) return null;
+  const afterHeight = name.slice(match[0].length);
+  const beforeAt = afterHeight.split('@')[0] ?? '';
+  const descriptor = beforeAt.trim().toLowerCase().replace(/\s+/g, ' ');
+  return { height, descriptor };
+}
+
+function descriptorSimilarity(sourceDesc: string, candidateDesc: string): number {
+  if (!sourceDesc || !candidateDesc) return 0;
+  if (sourceDesc === candidateDesc) return 4;
+  // Normalise Bambu's cross-series naming synonyms ("0.08mm High Quality @BBL H2C"
+  // vs "0.08mm Extra Fine @BBL X1C" or "0.16mm High Quality" vs "0.16mm Optimal").
+  const fineGroup = new Set(['high quality', 'extra fine', 'fine', 'optimal']);
+  if (fineGroup.has(sourceDesc) && fineGroup.has(candidateDesc)) return 2;
+  if (candidateDesc.includes(sourceDesc) || sourceDesc.includes(candidateDesc)) return 2;
+  return 0;
+}
+
+function findCrossPrinterProcessMatch(
+  by: UnifiedPresetsResponse,
+  printerName: string | null,
+  compatIndex: PrinterCompatibilityIndex,
+  preferredName: string,
+  fallbackDefaultName?: string | null,
+): PresetRef | null {
+  if (!printerName) return null;
+  const intent = parseProcessIntent(preferredName);
+  if (!intent) return null;
+
+  // When the source 3MF simply used its own printer's generic "0.20mm Standard"
+  // baseline and the user configured an explicit fallback default preset, let
+  // their configured fallback win; deliberate layer heights (0.08, 0.12, 0.16,
+  // 0.24, 0.28) or specialized profiles (Strength, High Quality, Draft) adapt.
+  if (
+    fallbackDefaultName &&
+    Math.abs(intent.height - DEFAULT_LAYER_HEIGHT_MM) < 0.005 &&
+    (intent.descriptor === '' || intent.descriptor === 'standard')
+  ) {
+    return null;
+  }
+
+  let best: { ref: PresetRef; score: number } | null = null;
+  for (const tier of SLICE_MODAL_TIER_ORDER) {
+    for (const p of by[tier].process) {
+      if (presetCompatibility(p, 'process', printerName, compatIndex) !== 'match') continue;
+      const cand = parseProcessIntent(p.name);
+      if (!cand) continue;
+      const diff = Math.abs(cand.height - intent.height);
+      if (diff > 0.021) continue;
+      const heightScore = (0.025 - diff) * 1000; // exact height dominates (~25 pts vs ~5 pts)
+      const descScore = descriptorSimilarity(intent.descriptor, cand.descriptor) * 3;
+      const score = heightScore + descScore + TIER_BONUS[tier];
+      if (best == null || score > best.score) {
+        best = { ref: { source: p.source, id: p.id }, score };
+      }
+    }
+  }
+  return best?.ref ?? null;
 }
 
 /**

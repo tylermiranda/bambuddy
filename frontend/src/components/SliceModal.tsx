@@ -68,6 +68,7 @@ import {
   printerProfileModel,
   printersOfModel,
 } from '../utils/sliceLoadedSpools';
+import { needsCrossLayoutArrange } from '../utils/printerModel';
 import {
   defaultNozzleFlows,
   extruderCount,
@@ -311,6 +312,7 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
   // them — these act on the geometry, whichever config drives the slice.
   const [autoOrient, setAutoOrient] = useState(false);
   const [autoArrange, setAutoArrange] = useState(defaultAutoArrange);
+  const explicitAutoArrange = useRef(defaultAutoArrange);
   // Per-source-instance rotations, keyed by the raw 3MF build-item index.
   // Kept across plate visits so Slice all includes every edit; the viewer
   // itself selects and filters the objects visible on the current plate.
@@ -788,6 +790,14 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
     () => printerProfileModel(embeddedPrinter, printerModels, printerParents),
     [embeddedPrinter, printerModels, printerParents],
   );
+  const crossLayoutArrangeNeeded = useMemo(
+    () => !useEmbedded && needsCrossLayoutArrange(sourcePrinterModel, profileModel),
+    [useEmbedded, sourcePrinterModel, profileModel],
+  );
+  useEffect(() => {
+    if (explicitAutoArrange.current) return;
+    setAutoArrange(crossLayoutArrangeNeeded);
+  }, [crossLayoutArrangeNeeded]);
   // The backend unions its cross-nozzle-class arrange with the request flag.
   // Mirror that effective lock only when both 3MF printer models resolve;
   // custom/unknown presets stay fail-open just as the backend detector does.
@@ -1304,7 +1314,11 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
       // them keeps the request identical to what older clients send.
       ...(autoOrient ? { auto_orient: true } : {}),
       ...(objectRotations.length > 0 ? { object_rotations: objectRotations } : {}),
-      ...(autoArrange ? { auto_arrange: true } : {}),
+      ...(autoArrange
+        ? { auto_arrange: true }
+        : crossLayoutArrangeNeeded && explicitAutoArrange.current
+          ? { auto_arrange: false }
+          : {}),
       // The editor lists the objects of the previewed file, and an edit on a
       // copy would name an instance the source does not have.
       ...(canCopy && copies > 1 && plate !== 0 && !forPreview ? { copies } : {}),
@@ -1833,7 +1847,10 @@ export function SliceModal({ source, onClose, defaultAutoArrange = false }: Slic
                   <input
                     type="checkbox"
                     checked={autoArrange || copiesActive}
-                    onChange={(e) => setAutoArrange(e.target.checked)}
+                    onChange={(e) => {
+                      explicitAutoArrange.current = true;
+                      setAutoArrange(e.target.checked);
+                    }}
                     disabled={isEnqueuing || copiesActive}
                     className="mt-0.5 cursor-pointer"
                   />

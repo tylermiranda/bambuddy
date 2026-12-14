@@ -649,3 +649,87 @@ def test_close_fan_first_x_layers_and_tqi_formatting_without_plus_minus() -> Non
     for f in res_5.findings:
         assert "+-" not in f.title
         assert "+-" not in f.detail
+
+
+@pytest.mark.unit
+def test_weak_first_layer_grip_detects_pinpoint_upright_and_undercut_line_art() -> None:
+    """Pinpoint upright parts and elephant-foot-undercut thin line art must flag weak_first_layer_grip,
+    while flat solid-backed parts pass cleanly.
+    """
+    # 1. Upright bow on pinpoint tips: ~1.9 mm^2 Layer 1 expanding to ~60 mm^2 upper layers
+    pinpoint_lines = ["M83", "M106 P1 S255", "; MACHINE_START_GCODE_END"]
+    pinpoint_lines.extend(
+        [
+            "; CHANGE_LAYER",
+            "; Z_HEIGHT: 0.2",
+            "; FEATURE: Outer wall",
+            "G0 X120 Y120 Z0.2 F18000",
+            "G1 X121 Y120 E0.16 F1800",
+        ]
+    )
+    for li in range(1, 10):
+        z = round(0.2 * (li + 1), 2)
+        pinpoint_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {z}",
+                "; FEATURE: Outer wall",
+                f"G0 X100 Y100 Z{z} F18000",
+                "G1 X140 Y100 E2.5 F3600",
+                "G1 X140 Y140 E2.5 F3600",
+            ]
+        )
+    pinpoint_lines.append("; EXECUTABLE_BLOCK_END")
+    res_pin = assess_gcode_text("\n".join(pinpoint_lines))
+    pin_finding = next((f for f in res_pin.findings if f.code == "weak_first_layer_grip"), None)
+    assert pin_finding is not None
+    assert pin_finding.severity == "critical"
+    assert res_pin.health_score < 90
+
+    # 2. Thin line-art spiral undercut by elephant-foot trim (0% solid pad, Layer 2 +20% wider, 70% aux fan)
+    undercut_lines = ["M83", "M106 P1 S255", "M106 P2 S178", "; MACHINE_START_GCODE_END"]
+    # Layer 1: 30 mm^2 thin walls, 0 solid pad
+    undercut_lines.extend(
+        [
+            "; CHANGE_LAYER",
+            "; Z_HEIGHT: 0.2",
+            "; FEATURE: Outer wall",
+            "G0 X70 Y75 Z0.2 F18000",
+            "G1 X120 Y75 E2.5 F1800",
+            "G1 E-0.6 F1800",
+        ]
+    )
+    for li in range(1, 5):
+        z = round(0.2 * (li + 1), 2)
+        undercut_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {z}",
+                "; FEATURE: Outer wall",
+                f"G0 X70 Y75 Z{z} F18000",
+                "G1 X120 Y75 E3.2 F3600",
+            ]
+        )
+    undercut_lines.append("; EXECUTABLE_BLOCK_END")
+    res_undercut = assess_gcode_text("\n".join(undercut_lines))
+    assert any(f.code == "weak_first_layer_grip" for f in res_undercut.findings)
+
+    # 3. Healthy flat solid-backed part (50% bottom surface pad, no L2 overhang) => no weak_first_layer_grip
+    flat_lines = ["M83", "M106 P1 S255", "; MACHINE_START_GCODE_END"]
+    for li in range(5):
+        z = round(0.2 * (li + 1), 2)
+        feat = "Bottom surface" if li == 0 else "Internal solid infill"
+        flat_lines.extend(
+            [
+                "; CHANGE_LAYER",
+                f"; Z_HEIGHT: {z}",
+                f"; FEATURE: {feat}",
+                f"G0 X110 Y110 Z{z} F18000",
+                "G1 X140 Y110 E2.5 F2400",
+                "G1 X140 Y140 E2.5 F2400",
+            ]
+        )
+    flat_lines.append("; EXECUTABLE_BLOCK_END")
+    res_flat = assess_gcode_text("\n".join(flat_lines))
+    assert not any(f.code == "weak_first_layer_grip" for f in res_flat.findings)
+
