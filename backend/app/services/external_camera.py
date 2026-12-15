@@ -744,6 +744,8 @@ async def _capture_rtsp_frame(url: str, timeout: int) -> bytes | None:
         # reference out of the stream cannot leave these protocols either.
         "-protocol_whitelist",
         _RTSP_PROTOCOL_WHITELIST,
+        "-fpsprobesize",
+        "0",
         "-i",
         effective_url,
         "-frames:v",
@@ -1316,6 +1318,8 @@ async def _stream_rtsp(
         "nobuffer",
         "-flags",
         "low_delay",
+        "-fpsprobesize",
+        "0",
         "-i",
         effective_url,
         "-f",

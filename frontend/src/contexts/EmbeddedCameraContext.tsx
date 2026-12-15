@@ -184,7 +184,11 @@ export function EmbeddedCameraProvider({ children }: { children: ReactNode }) {
       return list.some(p => p.id === printerId);
     };
     // Brought back into this tab, so onto whichever page it is on.
-    return listenForCameraPopIn(registerCameraTab(), (id, name) => openEmbeddedCamera(id, name, 'app'), canShow);
+    return listenForCameraPopIn(
+      registerCameraTab(),
+      (id, name, source) => openEmbeddedCamera(id, name, 'app', source),
+      canShow,
+    );
   }, [canView, openEmbeddedCamera, queryClient]);
 
   const openCameras = useMemo(() => Array.from(cameras.values()), [cameras]);

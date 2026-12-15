@@ -51,6 +51,7 @@ const STORAGE_KEY = 'bambuddy.streamOverlayBuilder';
 
 interface SavedChoices {
   printerId: number | null;
+  cameraSource: 'chamber' | 'external';
   fields: string[];
   size: OverlaySize;
   fps: number;
@@ -65,6 +66,7 @@ interface SavedChoices {
 
 const DEFAULT_CHOICES: SavedChoices = {
   printerId: null,
+  cameraSource: 'chamber',
   fields: DEFAULT_FIELDS,
   size: 'medium',
   fps: DEFAULT_FPS,
@@ -92,6 +94,7 @@ function loadChoices(): SavedChoices {
   const gradient = typeof v.from === 'string' && typeof v.to === 'string' && overlayGradient(v.from, v.to);
   return {
     printerId: typeof v.printerId === 'number' && Number.isSafeInteger(v.printerId) && v.printerId > 0 ? v.printerId : null,
+    cameraSource: v.cameraSource === 'external' ? 'external' : 'chamber',
     fields: Array.isArray(v.fields)
       ? v.fields.filter((field): field is string => FIELDS.some((f) => f.key === field))
       : DEFAULT_FIELDS,
@@ -142,6 +145,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
   const savedToastRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [printers, setPrinters] = useState<Printer[]>([]);
   const [printerId, setPrinterId] = useState<number | null>(saved.printerId);
+  const [cameraSource, setCameraSource] = useState<'chamber' | 'external'>(saved.cameraSource);
   const [fields, setFields] = useState<string[]>(saved.fields);
   const [size, setSize] = useState<OverlaySize>(saved.size);
   const [fps, setFps] = useState(saved.fps);
@@ -188,7 +192,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
 
   useEffect(() => {
     const choices: SavedChoices = {
-      printerId, fields, size, fps, artwork, backgroundTransparency, showCamera, layout,
+      printerId, cameraSource, fields, size, fps, artwork, backgroundTransparency, showCamera, layout,
       logo: branding.logo, from: branding.from, to: branding.to,
     };
     const serialized = JSON.stringify(choices);
@@ -203,7 +207,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
       savedToastRef.current = null;
       showToast(t('settings.toast.settingsSaved'));
     }, SAVED_TOAST_DELAY_MS);
-  }, [printerId, fields, size, fps, artwork, backgroundTransparency, showCamera, layout, branding.logo, branding.from, branding.to, showToast, t]);
+  }, [printerId, cameraSource, fields, size, fps, artwork, backgroundTransparency, showCamera, layout, branding.logo, branding.from, branding.to, showToast, t]);
 
   useEffect(() => () => {
     if (savedToastRef.current) clearTimeout(savedToastRef.current);
@@ -211,6 +215,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
 
   const resetChoices = () => {
     setPrinterId(printers[0]?.id ?? null);
+    setCameraSource(DEFAULT_CHOICES.cameraSource);
     setFields(DEFAULT_CHOICES.fields);
     setSize(DEFAULT_CHOICES.size);
     setFps(DEFAULT_CHOICES.fps);
@@ -238,6 +243,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
       params.set('backgroundTransparency', String(backgroundTransparency));
     }
     if (!showCamera) params.set('camera', 'false');
+    if (cameraSource === 'external') params.set('source', 'external');
     if (branding.logo) params.set('logo', '1');
     if (branding.from && branding.to) {
       params.set('progressFrom', branding.from);
@@ -250,7 +256,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
       else params.delete('layout');
       return { layout: orientation, url: `${window.location.origin}/overlay/${id}?${params.toString()}` };
     });
-  }, [printerId, fields, size, fps, showCamera, token, artwork, layout, branding, backgroundTransparency]);
+  }, [printerId, cameraSource, fields, size, fps, showCamera, token, artwork, layout, branding, backgroundTransparency]);
 
   const displayedUrl = (url: string) => {
     const masked = new URL(url);
@@ -282,6 +288,7 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
       const validGradient = overlayGradient(from, to);
       // Validate everything before updating any state. Never open the imported origin.
       setPrinterId(id);
+      setCameraSource(params.get('source') === 'external' ? 'external' : 'chamber');
       setLayout(params.get('layout') === 'portrait' ? 'portrait' : 'landscape');
       setFields(importedFields);
       setSize(importedSize as OverlaySize);
@@ -395,6 +402,24 @@ export function StreamOverlayBuilder({ onTokenCreated }: { onTokenCreated?: () =
                 {p.name}
               </option>
             ))}
+          </select>
+        </div>
+
+        <div>
+          <label
+            htmlFor="overlay-builder-camera-source"
+            className="block text-sm font-medium text-white mb-1"
+          >
+            {t('streamOverlay.builder.cameraSource', 'Camera source')}
+          </label>
+          <select
+            id="overlay-builder-camera-source"
+            value={cameraSource}
+            onChange={(e) => setCameraSource(e.target.value === 'external' ? 'external' : 'chamber')}
+            className="w-full px-3 py-2 bg-bambu-dark rounded-md text-white border border-bambu-dark-tertiary focus:border-bambu-green focus:outline-none"
+          >
+            <option value="chamber">{t('camera.sourceChamberDefault', 'Chamber (default)')}</option>
+            <option value="external">{t('camera.sourceExternal', 'External camera')}</option>
           </select>
         </div>
 

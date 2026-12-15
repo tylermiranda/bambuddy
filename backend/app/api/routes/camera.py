@@ -122,6 +122,13 @@ _last_frame_times: dict[int, float] = {}
 # Track stream start times for each printer
 _stream_start_times: dict[int, float] = {}
 
+# Separate external-camera frame & timing buffers so dual-camera setups
+# (Chamber + External on the same printer) never overwrite each other's
+# snapshot buffer, uptime, or stall detection timers.
+_external_last_frames: dict[int, bytes] = {}
+_external_last_frame_times: dict[int, float] = {}
+_external_stream_start_times: dict[int, float] = {}
+
 # Open external camera streams per printer ID: a count, so one viewer's stream
 # ending (a Cam Wall tile renews every minute) leaves the printer active for
 # the others while theirs still run.
@@ -189,6 +196,24 @@ def is_stream_active(printer_id: int) -> bool:
     in the buffer yet, or the upstream is mid-reconnect).
     """
     return _stream_registered(printer_id) or printer_id in _external_live_readers
+
+
+def _chamber_stream_registered(printer_id: int) -> bool:
+    """A built-in chamber/RTSP stream of this printer is in the process or chamber registry."""
+    prefix = f"{printer_id}-"
+    ext_prefix = f"{printer_id}-ext-"
+    return any(
+        k.startswith(prefix) and not k.startswith(ext_prefix) and proc.returncode is None
+        for k, proc in _active_streams.items()
+    ) or any(k.startswith(prefix) for k in _active_chamber_streams)
+
+
+def _external_stream_registered(printer_id: int) -> bool:
+    """An external camera stream of this printer is active."""
+    ext_prefix = f"{printer_id}-ext-"
+    return printer_id in _active_external_streams or any(
+        k.startswith(ext_prefix) and proc.returncode is None for k, proc in _active_streams.items()
+    )
 
 
 def _stream_registered(printer_id: int) -> bool:
@@ -339,51 +364,53 @@ def _new_fanout_stream_id(printer_id: int) -> str:
     return f"{printer_id}-fanout-{uuid.uuid4().hex[:8]}"
 
 
-def live_frame_for_capture(printer_id: int) -> tuple[bool, bytes | None]:
+def live_frame_for_capture(printer_id: int, source: str | None = None) -> tuple[bool, bytes | None]:
     """Should a one-shot capture stand down for the live view, and to what frame?
 
     Returns ``(defer, frame)``. ``defer`` True means DO NOT open a capture of
     your own: use ``frame`` when it isn't None, and otherwise skip this attempt
     rather than competing.
 
-    Both camera kinds allow exactly one reader — Bambu firmware permits one
-    connection, and a USB camera permits one V4L2 handle — so a capture that
-    races the live view doesn't degrade, it fails outright. #2707 measured 0 of
-    87 and 0 of 105 layer-timelapse captures on prints watched throughout, and
-    finish photos going out with no image attached.
-
-    Skipping when the buffer is momentarily empty (stream starting, mid-
-    reconnect) rather than falling through to a capture is the #1348 rule:
-    opening a competing handle kicks the viewer off, which is a worse outcome
-    than missing one frame.
+    When ``source`` is ``"chamber"`` or ``"external"``, only that camera's live
+    stream is checked so an active external RTSP viewer never hijacks or 503s
+    built-in chamber snapshots (and vice versa).
     """
+    if source == "chamber":
+        if not _chamber_stream_registered(printer_id):
+            return False, None
+        return True, _last_frames.get(printer_id)
+    if source == "external":
+        if not (_external_stream_registered(printer_id) or printer_id in _external_live_readers):
+            return False, None
+        return True, _external_last_frames.get(printer_id)
+    if _chamber_stream_registered(printer_id):
+        return True, _last_frames.get(printer_id)
+    if _external_stream_registered(printer_id) or printer_id in _external_live_readers:
+        return True, _last_frames.get(printer_id) or _external_last_frames.get(printer_id)
     if not is_stream_active(printer_id):
         return False, None
     return True, _last_frames.get(printer_id)
 
 
 def _release_printer_frame_state(printer_id: int | None) -> None:
-    """Drop a printer's buffered frame and timings — unless a stream still owns them.
-
-    These three dicts are keyed by printer, not by stream, so a departing
-    generator must not clear them while a newer stream for the same printer is
-    running. That used to happen routinely: stream ids were per-printer, so a
-    predecessor's cleanup wiped its successor's state, leaving
-    ``is_stream_active()`` False with a viewer attached (which is exactly what
-    the #1348 / #1271 guards read before deciding whether it is safe to open a
-    second camera connection), the janitor free to reap the live ffmpeg as an
-    orphan, and snapshots without a frame to reuse.
-
-    Call this AFTER removing the departing stream's own key, so the check
-    reports on other streams rather than on the caller. The external viewer
-    count is not consulted: an external upstream ends before its viewers are
-    told, and its frame must not outlive it.
-    """
-    if printer_id is None or _stream_registered(printer_id):
+    """Drop a printer's built-in chamber buffered frame and timings unless a chamber stream still owns them."""
+    if printer_id is None or _chamber_stream_registered(printer_id):
         return
-    _last_frames.pop(printer_id, None)
+    if not _external_stream_registered(printer_id):
+        _last_frames.pop(printer_id, None)
     _last_frame_times.pop(printer_id, None)
     _stream_start_times.pop(printer_id, None)
+
+
+def _release_external_frame_state(printer_id: int | None) -> None:
+    """Drop a printer's external buffered frame and timings unless an external stream still owns them."""
+    if printer_id is None or _external_stream_registered(printer_id):
+        return
+    _external_last_frames.pop(printer_id, None)
+    _external_last_frame_times.pop(printer_id, None)
+    _external_stream_start_times.pop(printer_id, None)
+    if not _chamber_stream_registered(printer_id):
+        _last_frames.pop(printer_id, None)
 
 
 async def _drain_pipe(reader) -> None:
@@ -1121,10 +1148,15 @@ def _external_fanout_key(printer_id: int, url: str, camera_type: str) -> str:
     return f"printer-{printer_id}-ext-{digest}"
 
 
-def _printer_broadcaster_keys(printer_id: int) -> list[str]:
-    """A printer's broadcaster keys: its own camera's, and any live external one."""
+def _printer_broadcaster_keys(printer_id: int, source: str | None = None) -> list[str]:
+    """A printer's broadcaster keys, optionally filtered to ``chamber`` or ``external``."""
     external = f"printer-{printer_id}-ext-"
-    return [f"printer-{printer_id}"] + [key for key in active_broadcaster_keys() if key.startswith(external)]
+    ext_keys = [key for key in active_broadcaster_keys() if key.startswith(external)]
+    if source == "external":
+        return ext_keys
+    if source == "chamber":
+        return [f"printer-{printer_id}"]
+    return [f"printer-{printer_id}"] + ext_keys
 
 
 async def _retire_other_external_broadcasters(printer_id: int, *, keep: str) -> None:
@@ -1149,10 +1181,9 @@ async def _external_upstream(
     keeps the ``{printer_id}-`` prefix both scanners key on.
     """
     stream_id = f"{printer_id}-ext-{uuid.uuid4().hex[:8]}"
-    # Set here, not only by a joining viewer: one that joined while the previous
-    # upstream was tearing down had its start time cleared by that teardown,
-    # and without one /camera/status never reports the stream stalled.
-    _stream_start_times[printer_id] = time.time()
+    # Track external startup and frame times independently of the built-in chamber stream.
+    _external_stream_start_times[printer_id] = time.time()
+    _external_last_frame_times.pop(printer_id, None)
     # The broadcaster's disconnect event doubles as the stream's: forget_printer
     # and the stop route set it, and generate_mjpeg_stream stops on it.
     _disconnect_events[stream_id] = disconnect_event
@@ -1171,15 +1202,11 @@ async def _external_upstream(
         _stream_last_frame_times[stream_id] = time.time()
 
     def _publish_external_frame(frame: bytes) -> None:
-        """Make the live frame reusable by one-shot consumers (#2707).
-
-        Raw frame, not the multipart-wrapped chunk the generator yields,
-        because that is what those consumers expect. Also in the grace window
-        after the last viewer, as on the printer's own camera: the upstream
-        still holds the camera, and a snapshot gets its frame.
-        """
+        """Make the live external frame reusable by external one-shot consumers (#2707)."""
         if not disconnect_event.is_set():
-            _last_frames[printer_id] = frame
+            _external_last_frames[printer_id] = frame
+            if not _chamber_stream_registered(printer_id):
+                _last_frames[printer_id] = frame
 
     try:
         async with contextlib.aclosing(
@@ -1200,7 +1227,7 @@ async def _external_upstream(
                     break
                 now = time.time()
                 _stream_last_frame_times[stream_id] = now
-                _last_frame_times[printer_id] = now
+                _external_last_frame_times[printer_id] = now
                 yield frame
     finally:
         # Best-effort unregister. If an abrupt teardown skips this finally, the
@@ -1212,8 +1239,8 @@ async def _external_upstream(
         _active_streams.pop(stream_id, None)
         _disconnect_events.pop(stream_id, None)
         _stream_last_frame_times.pop(stream_id, None)
-        # Clean up frame buffer and timestamps, as the printer's own camera does.
-        _release_printer_frame_state(printer_id)
+        # Clean up external frame buffer and timestamps independently of chamber.
+        _release_external_frame_state(printer_id)
         logger.info("External camera stream ended for printer %s", printer_id)
 
 
@@ -1335,9 +1362,8 @@ async def camera_stream(
                 _active_external_streams[printer_id] = _active_external_streams.get(printer_id, 0) + 1
                 if single_reader:
                     _external_live_readers[printer_id] = _external_live_readers.get(printer_id, 0) + 1
-                # When the shared upstream first started (setdefault), as for the
-                # printer's own camera; its end clears it.
-                _stream_start_times.setdefault(printer_id, time.time())
+                # When the shared external upstream first started (setdefault); its end clears it.
+                _external_stream_start_times.setdefault(printer_id, time.time())
                 logger.info("Camera viewer attached to %s (subscribers=%d)", fanout_key, broadcaster.subscriber_count)
                 try:
                     # aclosing, so a closed response unsubscribes at once, not
@@ -1480,35 +1506,25 @@ async def stop_camera_stream(
     printer_id: int,
     _: User | None = RequirePrinterPermissionIfAuthEnabled(Permission.CAMERA_VIEW),
     viewer: ViewerId = None,
+    source: str | None = None,
 ):
-    """Stop active camera streams for a printer.
-
-    Called by the frontend on viewer unmount (cam-wall tile, embedded viewer,
-    popup window). Accepts both GET and POST (POST for sendBeacon compatibility).
-
-    Reference-count guard: every viewer of a printer subscribes to the same
-    fan-out broadcaster, so a force-shutdown triggered by ONE leaving viewer
-    used to kill the others' streams (cam-wall tile froze when a user opened
-    then closed the embedded viewer). If any subscriber is still attached,
-    skip the force-teardown — the broadcaster's natural grace-shutdown (5 s
-    after subscribers drop to 0) handles cleanup when the leaving viewer's
-    HTTP connection actually closes.
-
-    External cameras fan out too (RC-C6), under their own broadcaster key, so
-    their viewers count the same way.
-    """
-    remaining_subscribers = sum(get_subscriber_count(key) for key in _printer_broadcaster_keys(printer_id))
+    """Stop active camera streams for a printer (optionally scoped to ``chamber`` or ``external``)."""
+    scoped_source = source if source in ("chamber", "external") else None
+    remaining_subscribers = sum(
+        get_subscriber_count(key) for key in _printer_broadcaster_keys(printer_id, source=scoped_source)
+    )
     if remaining_subscribers >= 1:
         logger.info(
-            "Skipping force-shutdown for printer %s: %d subscriber(s) still attached; "
+            "Skipping force-shutdown for printer %s (source=%s): %d subscriber(s) still attached; "
             "natural cleanup will tear down when last viewer disconnects",
             printer_id,
+            scoped_source or "all",
             remaining_subscribers,
         )
         return {"stopped": 0, "skipped": True}
 
-    stopped = await _stop_printer_streams(printer_id)
-    logger.info("Stopped %s camera stream(s) for printer %s", stopped, printer_id)
+    stopped = await _stop_printer_streams(printer_id, source=scoped_source)
+    logger.info("Stopped %s camera stream(s) for printer %s (source=%s)", stopped, printer_id, scoped_source or "all")
     return {"stopped": stopped}
 
 
@@ -1528,36 +1544,42 @@ async def forget_printer(printer_id: int) -> None:
     _last_frames.pop(printer_id, None)
     _last_frame_times.pop(printer_id, None)
     _stream_start_times.pop(printer_id, None)
+    _external_last_frames.pop(printer_id, None)
+    _external_last_frame_times.pop(printer_id, None)
+    _external_stream_start_times.pop(printer_id, None)
     _active_external_streams.pop(printer_id, None)
     _external_live_readers.pop(printer_id, None)
 
 
-async def _stop_printer_streams(printer_id: int) -> int:
+async def _stop_printer_streams(printer_id: int, source: str | None = None) -> int:
     """Stop the fan-out broadcasters and the stream processes of a printer."""
     stopped = 0
+    ext_prefix = f"{printer_id}-ext-"
 
-    # Tear down the fan-out broadcasters first (#1089): the printer's own camera
-    # and its external one. This cleanly notifies all subscribed viewers and asks
-    # the upstream generator to stop reconnecting before we fall back to
-    # forcefully killing the process below.
-    for key in _printer_broadcaster_keys(printer_id):
+    def _matches_source(stream_id: str) -> bool:
+        if not stream_id.startswith(f"{printer_id}-"):
+            return False
+        if source == "external":
+            return stream_id.startswith(ext_prefix)
+        if source == "chamber":
+            return not stream_id.startswith(ext_prefix)
+        return True
+
+    # Tear down the fan-out broadcasters first (#1089).
+    for key in _printer_broadcaster_keys(printer_id, source=source):
         if await shutdown_broadcaster(key):
             logger.info("Shut down camera fan-out broadcaster %s", key)
 
     # Stop ffmpeg/RTSP streams
     to_remove = []
     for stream_id, process in list(_active_streams.items()):
-        if stream_id.startswith(f"{printer_id}-"):
+        if _matches_source(stream_id):
             to_remove.append(stream_id)
             # Signal the generator to stop reconnecting BEFORE killing the process
             event = _disconnect_events.get(stream_id)
             if event:
                 event.set()
             if process.returncode is None:
-                # Shared helper, not an inline copy: it bounds the post-kill
-                # wait (#2580) — a killed-but-unreaped ffmpeg used to hang this
-                # request forever, exactly when the user hit Stop to recover a
-                # stuck stream.
                 await _terminate_ffmpeg(process, stream_id)
                 stopped += 1
                 logger.info("Terminated ffmpeg process for stream %s", stream_id)
@@ -1568,26 +1590,26 @@ async def _stop_printer_streams(printer_id: int) -> int:
         _disconnect_events.pop(stream_id, None)
         _stream_last_frame_times.pop(stream_id, None)
 
-    # Stop chamber image streams
-    to_remove_chamber = []
-    for stream_id, (_reader, writer) in list(_active_chamber_streams.items()):
-        if stream_id.startswith(f"{printer_id}-"):
-            to_remove_chamber.append(stream_id)
-            # Signal the generator to stop
-            event = _disconnect_events.get(stream_id)
-            if event:
-                event.set()
-            try:
-                writer.close()
-                stopped += 1
-                logger.info("Closed chamber image connection for stream %s", stream_id)
-            except OSError as e:
-                logger.warning("Error stopping chamber stream %s: %s", stream_id, e)
+    # Stop chamber image streams (chamber source only)
+    if source != "external":
+        to_remove_chamber = []
+        for stream_id, (_reader, writer) in list(_active_chamber_streams.items()):
+            if stream_id.startswith(f"{printer_id}-"):
+                to_remove_chamber.append(stream_id)
+                event = _disconnect_events.get(stream_id)
+                if event:
+                    event.set()
+                try:
+                    writer.close()
+                    stopped += 1
+                    logger.info("Closed chamber image connection for stream %s", stream_id)
+                except OSError as e:
+                    logger.warning("Error stopping chamber stream %s: %s", stream_id, e)
 
-    for stream_id in to_remove_chamber:
-        _active_chamber_streams.pop(stream_id, None)
-        _disconnect_events.pop(stream_id, None)
-        _stream_last_frame_times.pop(stream_id, None)
+        for stream_id in to_remove_chamber:
+            _active_chamber_streams.pop(stream_id, None)
+            _disconnect_events.pop(stream_id, None)
+            _stream_last_frame_times.pop(stream_id, None)
 
     return stopped
 
@@ -1647,6 +1669,17 @@ async def _snapshot_response(printer_id: int, printer: Printer, source: str | No
 
     # Capture from external camera when requested or configured as default
     if use_external:
+        if not printer.external_camera_snapshot_url:
+            defer_ext, ext_live_frame = live_frame_for_capture(printer_id, source="external")
+            if defer_ext and ext_live_frame:
+                return Response(content=ext_live_frame, media_type="image/jpeg", headers=headers)
+            if defer_ext and (printer.external_camera_type or "").lower() == "usb":
+                raise HTTPException(
+                    status_code=503,
+                    detail="The external USB camera is in use by the live view, which is still starting. Try again in a moment.",
+                    headers={"Retry-After": "2"},
+                )
+
         from backend.app.services.external_camera import capture_frame
 
         frame_data = await capture_frame(
@@ -1667,9 +1700,10 @@ async def _snapshot_response(printer_id: int, printer: Printer, source: str | No
         )
 
     # Chamber camera snapshot:
-    # A viewer is watching: Bambu firmware allows one reader, so a capture
-    # of our own would fail or knock the viewer off. Answer with the live frame.
-    defer, live_frame = live_frame_for_capture(printer_id)
+    # A viewer is watching the built-in chamber stream: Bambu firmware allows one
+    # reader, so a capture of our own would fail or knock the viewer off. Answer
+    # with the live chamber frame (ignoring any concurrent external stream).
+    defer, live_frame = live_frame_for_capture(printer_id, source="chamber")
     if defer:
         if live_frame:
             return Response(content=live_frame, media_type="image/jpeg", headers=headers)
@@ -1780,63 +1814,63 @@ async def diagnose_camera_route(
 async def camera_status(
     printer_id: int,
     _: User | None = RequirePrinterPermissionIfAuthEnabled(Permission.CAMERA_VIEW),
+    source: str | None = None,
 ):
-    """Get the status of an active camera stream.
+    """Get the status of an active camera stream (optionally scoped to ``chamber`` or ``external``).
 
     Returns whether a stream is active and when the last frame was received.
     Used by the frontend to detect stalled streams and auto-reconnect.
     """
     import time
 
-    # Check if there's an active stream for this printer
-    has_active_stream = False
-
-    # Check external camera streams
-    if printer_id in _active_external_streams:
-        has_active_stream = True
-
-    # Check ffmpeg/RTSP streams
-    if not has_active_stream:
-        for stream_id in _active_streams:
-            if stream_id.startswith(f"{printer_id}-"):
-                process = _active_streams[stream_id]
-                if process.returncode is None:
-                    has_active_stream = True
-                    break
-
-    # Check chamber image streams
-    if not has_active_stream:
-        for stream_id in _active_chamber_streams:
-            if stream_id.startswith(f"{printer_id}-"):
-                has_active_stream = True
-                break
-
-    # Get timing information
     current_time = time.time()
-    last_frame_time = _last_frame_times.get(printer_id)
-    stream_start_time = _stream_start_times.get(printer_id)
+    chamber_active = _chamber_stream_registered(printer_id)
+    external_active = _external_stream_registered(printer_id)
 
-    # Calculate seconds since last frame
-    seconds_since_frame = None
-    if last_frame_time is not None:
-        seconds_since_frame = current_time - last_frame_time
+    if source == "external":
+        has_active_stream = external_active
+        has_frames = printer_id in _external_last_frames
+        last_frame_time = _external_last_frame_times.get(printer_id)
+        stream_start_time = _external_stream_start_times.get(printer_id)
+        startup_grace = 15.0
+        frame_stall_limit = 15.0
+    elif source == "chamber":
+        has_active_stream = chamber_active
+        has_frames = printer_id in _last_frames
+        last_frame_time = _last_frame_times.get(printer_id)
+        stream_start_time = _stream_start_times.get(printer_id)
+        startup_grace = 10.0
+        frame_stall_limit = 10.0
+    elif chamber_active or not external_active:
+        has_active_stream = chamber_active
+        has_frames = printer_id in _last_frames
+        last_frame_time = _last_frame_times.get(printer_id)
+        stream_start_time = _stream_start_times.get(printer_id)
+        startup_grace = 10.0
+        frame_stall_limit = 10.0
+    else:
+        has_active_stream = external_active
+        has_frames = printer_id in _external_last_frames or printer_id in _last_frames
+        last_frame_time = _external_last_frame_times.get(printer_id)
+        stream_start_time = _external_stream_start_times.get(printer_id)
+        startup_grace = 15.0
+        frame_stall_limit = 15.0
 
-    # Calculate stream uptime
-    stream_uptime = None
-    if stream_start_time is not None:
-        stream_uptime = current_time - stream_start_time
+    seconds_since_frame = (current_time - last_frame_time) if last_frame_time is not None else None
+    stream_uptime = (current_time - stream_start_time) if stream_start_time is not None else None
 
     return {
         "active": has_active_stream,
-        "has_frames": printer_id in _last_frames,
+        "has_frames": has_frames,
         "seconds_since_frame": seconds_since_frame,
         "stream_uptime": stream_uptime,
-        # Consider stalled if no frame for more than 10 seconds after stream started
         "stalled": (
             has_active_stream
             and stream_uptime is not None
-            and stream_uptime > 5  # Give 5 seconds for stream to start
-            and (seconds_since_frame is None or seconds_since_frame > 10)
+            and (
+                (seconds_since_frame is None and stream_uptime > startup_grace)
+                or (seconds_since_frame is not None and seconds_since_frame > frame_stall_limit)
+            )
         ),
     }
 

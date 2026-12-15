@@ -72,6 +72,7 @@ async def list_camwall_printers(
             "name": printer.name,
             "model": printer.model,
             "camera_rotation": printer.camera_rotation or 0,
+            "has_external_camera": bool(printer.external_camera_enabled and printer.external_camera_url),
             "awaiting_plate_clear": bool(getattr(printer, "awaiting_plate_clear", False)),
             # Mirrors get_printer_status(): no state object at all means the
             # printer was never connected this run; a state object still has

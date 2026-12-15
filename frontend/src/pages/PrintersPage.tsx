@@ -2339,7 +2339,7 @@ function PrinterCard({
   onUnassignSpoolmanSpool?: (spoolmanSpoolId: number) => void;
   timeFormat?: 'system' | '12h' | '24h';
   cameraViewMode?: CameraViewMode;
-  onOpenEmbeddedCamera?: (printerId: number, printerName: string) => void;
+  onOpenEmbeddedCamera?: (printerId: number, printerName: string, source?: 'chamber' | 'external') => void;
   onSelectCameraViewMode?: (mode: CameraViewMode) => void;
   checkPrinterFirmware?: boolean;
   dryingPresets?: Record<string, DryingPreset>;
@@ -4279,44 +4279,74 @@ function PrinterCard({
   // -- the split button's two halves want the same action but disagree about
   // whether the choice was deliberate enough to keep.
   const webApp = isStandaloneWebApp();
-  const openCameraIn = (mode: CameraViewMode) => {
+  const hasExternalCamera = Boolean(printer.external_camera_enabled && printer.external_camera_url);
+  const openCameraIn = (mode: CameraViewMode, source: 'chamber' | 'external' = 'chamber') => {
     if (mode === 'embedded' && onOpenEmbeddedCamera) {
-      onOpenEmbeddedCamera(printer.id, printer.name);
+      onOpenEmbeddedCamera(printer.id, printer.name, source);
     } else {
-      openCameraWindow(printer.id);
+      openCameraWindow(printer.id, source);
     }
   };
 
   // Picking a mode both opens the camera that way and makes it the mode the
   // plain icon uses from now on. A menu that only changed a preference would
   // leave the user with a second click to do the thing they already asked for.
-  const cameraViewModeMenuItems: ContextMenuItem[] = (
-    [
-      {
-        mode: 'window' as const,
-        icon: <ExternalLink className="w-4 h-4" />,
-        label: t('settings.newWindow'),
-        title: t('settings.cameraWindowDescription'),
-      },
-      {
-        mode: 'embedded' as const,
-        icon: <PictureInPicture2 className="w-4 h-4" />,
-        label: t('settings.embeddedOverlay'),
-        title: t('settings.cameraOverlayDescription'),
-      },
-    ]
-  ).map(({ mode, icon, label, title }) => ({
-    icon,
-    // The remembered mode is marked in the label itself: the icon slot already
-    // carries the mode's own icon, and a separate tick column would push both
-    // entries out of line with every other card menu.
-    label: mode === cameraViewMode ? `${label} ✓` : label,
-    title,
-    onClick: () => {
-      onSelectCameraViewMode?.(mode);
-      openCameraIn(mode);
-    },
-  }));
+  const baseCameraViewModeItems: ContextMenuItem[] = webApp
+    ? [
+        {
+          icon: <PictureInPicture2 className="w-4 h-4" />,
+          label: `${t('camera.sourceChamber', 'Chamber')} (${t('settings.embeddedOverlay')})`,
+          onClick: () => openCameraIn('embedded', 'chamber'),
+        },
+      ]
+    : (
+        [
+          {
+            mode: 'window' as const,
+            icon: <ExternalLink className="w-4 h-4" />,
+            label: t('settings.newWindow'),
+            title: t('settings.cameraWindowDescription'),
+          },
+          {
+            mode: 'embedded' as const,
+            icon: <PictureInPicture2 className="w-4 h-4" />,
+            label: t('settings.embeddedOverlay'),
+            title: t('settings.cameraOverlayDescription'),
+          },
+        ]
+      ).map(({ mode, icon, label, title }) => ({
+        icon,
+        // The remembered mode is marked in the label itself: the icon slot already
+        // carries the mode's own icon, and a separate tick column would push both
+        // entries out of line with every other card menu.
+        label: mode === cameraViewMode ? `${label} ✓` : label,
+        title,
+        onClick: () => {
+          onSelectCameraViewMode?.(mode);
+          openCameraIn(mode, 'chamber');
+        },
+      }));
+
+  const cameraViewModeMenuItems: ContextMenuItem[] = hasExternalCamera
+    ? [
+        ...baseCameraViewModeItems,
+        {
+          divider: true,
+          icon: <PictureInPicture2 className="w-4 h-4" />,
+          label: `${t('camera.sourceExternal', 'External')} (${t('settings.embeddedOverlay')})`,
+          onClick: () => openCameraIn('embedded', 'external'),
+        },
+        ...(!webApp
+          ? [
+              {
+                icon: <ExternalLink className="w-4 h-4" />,
+                label: `${t('camera.sourceExternal', 'External')} (${t('settings.newWindow')})`,
+                onClick: () => openCameraIn('window', 'external'),
+              },
+            ]
+          : []),
+      ]
+    : baseCameraViewModeItems;
   const renderAmsSlotActions = ({
     amsId,
     slotId,
@@ -7850,15 +7880,15 @@ function PrinterCard({
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => openCameraIn(cameraViewMode)}
+                    onClick={() => openCameraIn(cameraViewMode, 'chamber')}
                     disabled={!status?.connected || !hasPermission('camera:view')}
                     title={!hasPermission('camera:view') ? t('printers.permission.noCamera') : (cameraViewMode === 'embedded' ? t('printers.openCameraOverlay') : t('printers.openCameraWindow'))}
-                    className={webApp ? footerIconButtonClass : `${footerIconButtonClass} !rounded-r-none`}
+                    className={webApp && !hasExternalCamera ? footerIconButtonClass : `${footerIconButtonClass} !rounded-r-none`}
                   >
                     <Video className="w-[var(--pc-i4,1rem)] h-[var(--pc-i4,1rem)]" />
                   </Button>
-                  {/* A home-screen web app has only the overlay (#3419). */}
-                  {!webApp && (
+                  {/* A home-screen web app has only the overlay (#3419), except when offering an External camera picker. */}
+                  {(!webApp || hasExternalCamera) && (
                   <Button
                     variant="secondary"
                     size="sm"
@@ -7880,7 +7910,7 @@ function PrinterCard({
                   </Button>
                   )}
                 </div>
-                {cameraMenuAnchor && !webApp && (
+                {cameraMenuAnchor && (!webApp || hasExternalCamera) && (
                   <ContextMenu
                     x={cameraMenuAnchor.x}
                     y={cameraMenuAnchor.y}
@@ -8412,6 +8442,7 @@ function PrinterCard({
             printer.name
           }
           defaultProjectUrl={null}
+          hasExternalCamera={hasExternalCamera}
           isPrinting={status?.state === 'RUNNING' || status?.state === 'PAUSE'}
           isSubmitting={createPrintShareMutation.isPending}
           createdShare={createdPrintShare}
@@ -10551,7 +10582,11 @@ export function PrintersPage() {
   // every page (#2737).
   const { openEmbeddedCamera } = useEmbeddedCameras();
   // Opened from a card, a camera belongs to this page (shown nowhere else).
-  const openCardCamera = useCallback((id: number, name: string) => openEmbeddedCamera(id, name, 'printers', 'chamber'), [openEmbeddedCamera]);
+  const openCardCamera = useCallback(
+    (id: number, name: string, source: 'chamber' | 'external' = 'chamber') =>
+      openEmbeddedCamera(id, name, 'printers', source),
+    [openEmbeddedCamera],
+  );
 
   const { data: printers, isLoading } = useQuery({
     queryKey: ['printers'],
@@ -11565,13 +11600,13 @@ export function PrintersPage() {
           maxLive={camWallMaxLive}
           snapshotIntervalSec={camWallSnapshotSec}
           tileSize={camWallTileSize}
-          onTileClick={(id, name) => {
+          onTileClick={(id, name, src) => {
             // A wall tile has no room for a split button, so it follows the
             // mode the card buttons last chose.
             if (cameraViewMode === 'embedded') {
-              openEmbeddedCamera(id, name, 'printers', 'chamber');
+              openEmbeddedCamera(id, name, 'printers', src || 'chamber');
             } else {
-              openCameraWindow(id);
+              openCameraWindow(id, src);
             }
           }}
           statusMode={camWallStatusMode}

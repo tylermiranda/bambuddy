@@ -159,6 +159,7 @@ async def get_public_share(public_id: str, db: AsyncSession = Depends(get_db)):
         "printer_name": printer.name if printer else None,
         "model": printer.model if printer else None,
         "camera_rotation": (printer.camera_rotation or 0) if printer else 0,
+        "has_external_camera": bool(printer and printer.external_camera_enabled and printer.external_camera_url),
         "awaiting_plate_clear": bool(getattr(printer, "awaiting_plate_clear", False)) if printer else False,
         "time_format": time_format,
         "ended_at": share.ended_at.isoformat() if share.ended_at else None,

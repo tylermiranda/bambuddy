@@ -35,6 +35,7 @@ function formatTrayHex(raw: string | null | undefined): string {
 interface CameraTileProps {
   printerId: number;
   printerName: string;
+  source?: 'chamber' | 'external';
   cameraRotation?: number;
   mode: CameraTileMode;
   snapshotIntervalMs: number;
@@ -113,6 +114,7 @@ const BUCKET_CHIP_CLASS: Record<StatusBucket, string> = {
 export function CameraTile({
   printerId,
   printerName,
+  source = 'chamber',
   cameraRotation = 0,
   mode,
   snapshotIntervalMs,
@@ -158,6 +160,10 @@ export function CameraTile({
   // The last frame, shown over the tile while a renewal reopens the stream (#3837).
   const { canvasRef: frozenRef, frozen, freeze, release: releaseFrozen } = useFrozenFrame();
 
+  const sourceQuery = source === 'external' ? '&source=external' : '';
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+
   // Tell the backend to release its MJPEG transcoder when this tile stops
   // being live — either by unmounting or by transitioning to snapshot/paused.
   // EmbeddedCameraViewer uses the same /camera/stop with keepalive on unmount.
@@ -169,7 +175,7 @@ export function CameraTile({
       const headers: Record<string, string> = {};
       const token = getAuthToken();
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}`, {
+      fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}${sourceQuery}`, {
         method: 'POST',
         keepalive: true,
         headers,
@@ -178,7 +184,7 @@ export function CameraTile({
     setErrored(false);
     snapshotRetriedRef.current = false;
     setBust((b) => b + 1);
-  }, [mode, printerId, viewerId]);
+  }, [mode, printerId, viewerId, source, sourceQuery]);
 
   useEffect(() => {
     return () => {
@@ -186,7 +192,8 @@ export function CameraTile({
         const headers: Record<string, string> = {};
         const token = getAuthToken();
         if (token) headers['Authorization'] = `Bearer ${token}`;
-        fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}`, {
+        const stopQuery = sourceRef.current === 'external' ? '&source=external' : '';
+        fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}${stopQuery}`, {
           method: 'POST',
           keepalive: true,
           headers,
@@ -276,10 +283,10 @@ export function CameraTile({
   }, [mode, connected, reopenAfter, clearFirstFrameTimer, freeze, releaseFrozen]);
 
   const liveUrl = withStreamToken(
-    `/api/v1/printers/${printerId}/camera/stream?fps=${LIVE_FPS}&t=${bust}&viewer=${viewerId}`,
+    `/api/v1/printers/${printerId}/camera/stream?fps=${LIVE_FPS}${sourceQuery}&t=${bust}&viewer=${viewerId}`,
   );
   const snapshotUrl = withStreamToken(
-    `/api/v1/printers/${printerId}/camera/snapshot?t=${bust}`,
+    `/api/v1/printers/${printerId}/camera/snapshot?${source === 'external' ? 'source=external&' : ''}t=${bust}`,
   );
   // The img gets its src from here, at commit, never from a prop (#3431).
   const attachImg = useStreamImgRef(imgRef, reopening ? undefined : mode === 'live' ? liveUrl : snapshotUrl);

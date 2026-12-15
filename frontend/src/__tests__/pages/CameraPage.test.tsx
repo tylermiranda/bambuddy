@@ -485,6 +485,24 @@ describe('CameraPage', () => {
         expect(src).toContain('fps=15');
       });
     });
+
+    it('honors ?source=external query parameter and passes source=external to stream and stop', async () => {
+      const fetchSpy = vi.spyOn(global, 'fetch');
+      try {
+        const { unmount } = renderCameraPage(1, '?source=external');
+
+        await waitFor(() => {
+          const src = (document.querySelector('img') as HTMLImageElement | null)?.getAttribute('src') || '';
+          expect(src).toContain('source=external');
+        });
+
+        unmount();
+        const stop = fetchSpy.mock.calls.map(([url]) => String(url)).find((url) => url.includes('/camera/stop'));
+        expect(stop).toContain('source=external');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
   });
 
   describe('back into a Bambuddy tab (#2737)', () => {

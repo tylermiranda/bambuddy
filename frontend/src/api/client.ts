@@ -403,6 +403,7 @@ export interface CamWallPrinter {
   name: string;
   model?: string | null;
   camera_rotation: number;
+  has_external_camera?: boolean;
   awaiting_plate_clear?: boolean;
   connected: boolean;
   state: string | null;
@@ -426,6 +427,7 @@ export interface OverlayStatus {
   name: string;
   model: string | null;
   camera_rotation: number;
+  has_external_camera?: boolean;
   connected: boolean;
   state: string | null;
   current_print: string | null;
@@ -482,6 +484,7 @@ export interface PrintSharePublicResponse {
   printer_name: string | null;
   model: string | null;
   camera_rotation: number;
+  has_external_camera?: boolean;
   awaiting_plate_clear?: boolean;
   time_format: 'system' | '12h' | '24h' | string;
   ended_at: string | null;
@@ -8788,8 +8791,10 @@ export const api = {
     }),
   getPrintSharePublic: (publicId: string) =>
     request<PrintSharePublicResponse>(`/print-shares/${encodeURIComponent(publicId)}/public`),
-  getCameraStatus: (printerId: number) =>
-    request<{ active: boolean; stalled: boolean }>(`/printers/${printerId}/camera/status`),
+  getCameraStatus: (printerId: number, source?: 'chamber' | 'external') =>
+    request<{ active: boolean; stalled: boolean }>(
+      `/printers/${printerId}/camera/status${source ? `?source=${encodeURIComponent(source)}` : ''}`,
+    ),
   diagnoseCamera: (printerId: number) =>
     request<CameraDiagnoseResult>(`/printers/${printerId}/camera/diagnose`, { method: 'POST' }),
   diagnosePrinter: (printerId: number) =>

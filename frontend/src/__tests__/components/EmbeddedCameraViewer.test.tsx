@@ -188,6 +188,21 @@ describe('EmbeddedCameraViewer pop-out (#2737)', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it('preserves source=external when popping out an external camera overlay', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue({} as Window);
+    const onClose = vi.fn();
+    render(<EmbeddedCameraViewer printerId={7} printerName="P1S" source="external" onClose={onClose} />);
+    await settle();
+
+    const img = screen.getByAltText('Camera stream');
+    expect(img.getAttribute('src')).toContain('source=external');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open in its own window' }));
+
+    expect(open).toHaveBeenCalledWith('/camera/7?source=external', 'camera-7-external', expect.any(String));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it('offers no window to pop out to in a home-screen web app (#3419)', async () => {
     Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
     try {

@@ -29,6 +29,7 @@ type Props = {
   printerName: string;
   defaultTitle: string;
   defaultProjectUrl?: string | null;
+  hasExternalCamera?: boolean;
   isPrinting?: boolean;
   isSubmitting: boolean;
   onSubmit: (values: PrintShareFormValues) => void;
@@ -55,6 +56,7 @@ export function PrintShareModal({
   printerName,
   defaultTitle,
   defaultProjectUrl,
+  hasExternalCamera = false,
   isPrinting = true,
   isSubmitting,
   onSubmit,
@@ -64,15 +66,17 @@ export function PrintShareModal({
   const { t } = useTranslation();
   const [title, setTitle] = useState(defaultTitle);
   const [projectUrl, setProjectUrl] = useState(defaultProjectUrl?.trim() || '');
+  const [cameraSource, setCameraSource] = useState<'chamber' | 'external'>('chamber');
   const [endMode, setEndMode] = useState<EndMode>(() => (isPrinting ? 'print' : 'revoke'));
   const [durationHours, setDurationHours] = useState(24);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
 
-  const shareUrl = useMemo(
-    () => (createdShare ? resolveShareUrl(createdShare) : ''),
-    [createdShare],
-  );
+  const shareUrl = useMemo(() => {
+    if (!createdShare) return '';
+    const base = resolveShareUrl(createdShare);
+    return cameraSource === 'external' ? `${base}${base.includes('?') ? '&' : '?'}source=external` : base;
+  }, [createdShare, cameraSource]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -148,6 +152,33 @@ export function PrintShareModal({
 
           {createdShare ? (
             <>
+              {hasExternalCamera && (
+                <div className="space-y-1">
+                  <span className="block text-sm text-zinc-300">
+                    {t('printShare.cameraSource', 'Camera view')}
+                  </span>
+                  <div className="inline-flex rounded border border-bambu-dark-tertiary bg-bambu-dark p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setCameraSource('chamber')}
+                      className={`px-3 py-1 rounded transition-colors ${
+                        cameraSource === 'chamber' ? 'bg-bambu-green text-black font-semibold' : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {t('camera.sourceChamberDefault', 'Chamber (default)')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCameraSource('external')}
+                      className={`px-3 py-1 rounded transition-colors ${
+                        cameraSource === 'external' ? 'bg-bambu-green text-black font-semibold' : 'text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {t('camera.sourceExternal', 'External')}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="space-y-2">
                 <label className="text-sm text-zinc-300">
                   {t('printShare.shareUrl', 'Share URL')}
@@ -223,6 +254,34 @@ export function PrintShareModal({
                     )}
                   </p>
                 </div>
+
+                {hasExternalCamera && (
+                  <div>
+                    <span className="block text-sm text-zinc-300 mb-1">
+                      {t('printShare.cameraSource', 'Camera view')}
+                    </span>
+                    <div className="inline-flex rounded border border-bambu-dark-tertiary bg-bambu-dark p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setCameraSource('chamber')}
+                        className={`px-3 py-1 rounded transition-colors ${
+                          cameraSource === 'chamber' ? 'bg-bambu-green text-black font-semibold' : 'text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {t('camera.sourceChamberDefault', 'Chamber (default)')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCameraSource('external')}
+                        className={`px-3 py-1 rounded transition-colors ${
+                          cameraSource === 'external' ? 'bg-bambu-green text-black font-semibold' : 'text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {t('camera.sourceExternal', 'External')}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <fieldset className="space-y-2">
                   <legend className="text-sm text-zinc-300 mb-1">

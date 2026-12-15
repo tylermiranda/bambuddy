@@ -14,10 +14,19 @@ import type { TimeFormat } from '../utils/date';
 // more than that. Printer[] satisfies this structurally, and so does the
 // smaller payload the token-authenticated kiosk feed returns (#2531) — which
 // deliberately carries neither serial number nor IP.
+export type CameraWallSourceMode = 'chamber' | 'external' | 'both';
+
 export interface CameraWallPrinter {
   id: number;
   name: string;
   camera_rotation?: number;
+  external_camera_enabled?: boolean;
+  external_camera_url?: string | null;
+  has_external_camera?: boolean;
+}
+
+function printerHasExternal(p: CameraWallPrinter): boolean {
+  return Boolean(p.has_external_camera || (p.external_camera_enabled && p.external_camera_url));
 }
 
 // What a tile draws from a printer's status. PrinterStatus satisfies it; so
@@ -87,7 +96,9 @@ interface CameraWallProps {
   onChangeStatusMode: (next: CameraTileStatusMode) => void;
   // Omitted on a kiosk wall: a TV has no pointer, and click-through would open
   // a page the wall's token cannot authenticate. Tiles render inert instead.
-  onTileClick?: (printerId: number, printerName: string) => void;
+  onTileClick?: (printerId: number, printerName: string, source?: 'chamber' | 'external') => void;
+  cameraSource?: CameraWallSourceMode;
+  onChangeCameraSource?: (next: CameraWallSourceMode) => void;
   // Supplied by the kiosk page, which polls one feed for the whole wall. When
   // absent the component fetches per-printer status itself, reusing the
   // ['printerStatus', id] cache the printer cards already populate.
@@ -115,6 +126,7 @@ const MIN_SNAPSHOT_SEC = 2;
 const MAX_SNAPSHOT_SEC = 60;
 const STATUS_MODES: CameraTileStatusMode[] = ['off', 'compact', 'full'];
 const CONTROLS_MODES: CamWallControlsMode[] = ['hover', 'always'];
+const CAMERA_SOURCE_MODES: CameraWallSourceMode[] = ['chamber', 'external', 'both'];
 
 export function CameraWall({
   printers,
@@ -122,6 +134,8 @@ export function CameraWall({
   snapshotIntervalSec,
   statusMode,
   onTileClick,
+  cameraSource: cameraSourceProp,
+  onChangeCameraSource,
   onChangeMaxLive,
   onChangeSnapshotIntervalSec,
   onChangeStatusMode,
@@ -134,7 +148,31 @@ export function CameraWall({
   timeFormat = 'system',
 }: CameraWallProps) {
   const { t } = useTranslation();
-  const tileRefs = useRef<Map<number, HTMLDivElement | null>>(new Map());
+  const tileRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const [internalCameraSource, setInternalCameraSource] = useState<CameraWallSourceMode>(() => {
+    try {
+      const saved = localStorage.getItem('camWallCameraSource');
+      if (saved === 'external' || saved === 'both' || saved === 'chamber') return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'chamber';
+  });
+  const [tileSourceOverrides, setTileSourceOverrides] = useState<Record<number, 'chamber' | 'external'>>({});
+  const cameraSource = cameraSourceProp ?? internalCameraSource;
+  const setCameraSource = (next: CameraWallSourceMode) => {
+    setTileSourceOverrides({});
+    if (cameraSourceProp === undefined) {
+      setInternalCameraSource(next);
+      try {
+        localStorage.setItem('camWallCameraSource', next);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    onChangeCameraSource?.(next);
+  };
+  const anyPrinterHasExternal = useMemo(() => printers.some(printerHasExternal), [printers]);
 
   // Reuses the same ['printerStatus', id] cache that each PrinterCard
   // populates, so flipping between Cards and Cam Wall is instant. Skipped
@@ -165,9 +203,49 @@ export function CameraWall({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [printers, statusQueries, statuses]);
   const statusByPrinter = statuses ?? fetchedStatuses;
-  const [visibleIds, setVisibleIds] = useState<Set<number>>(() => new Set());
+  const [visibleKeys, setVisibleKeys] = useState<Set<string>>(() => new Set());
   const [showSettings, setShowSettings] = useState(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
+
+  const wallTiles = useMemo(() => {
+    const items: Array<{
+      tileKey: string;
+      printer: CameraWallPrinter;
+      source: 'chamber' | 'external';
+      displayName: string;
+      hasExternal: boolean;
+    }> = [];
+    for (const p of printers) {
+      const hasExt = printerHasExternal(p);
+      if (cameraSource === 'both' && hasExt) {
+        items.push({
+          tileKey: `${p.id}:chamber`,
+          printer: p,
+          source: 'chamber',
+          displayName: `${p.name} (Chamber)`,
+          hasExternal: true,
+        });
+        items.push({
+          tileKey: `${p.id}:external`,
+          printer: p,
+          source: 'external',
+          displayName: `${p.name} (External)`,
+          hasExternal: true,
+        });
+      } else {
+        const defaultSrc: 'chamber' | 'external' = cameraSource === 'external' && hasExt ? 'external' : 'chamber';
+        const effectiveSrc = hasExt ? (tileSourceOverrides[p.id] ?? defaultSrc) : 'chamber';
+        items.push({
+          tileKey: String(p.id),
+          printer: p,
+          source: effectiveSrc,
+          displayName: p.name,
+          hasExternal: hasExt,
+        });
+      }
+    }
+    return items;
+  }, [printers, cameraSource, tileSourceOverrides]);
 
   useEffect(() => {
     if (!showSettings) return;
@@ -181,18 +259,16 @@ export function CameraWall({
   }, [showSettings]);
 
   // IntersectionObserver: a tile is "visible" when ≥40% of it is on-screen.
-  // 40% (not 0%) avoids flicker at scroll boundaries where a tile is fractionally
-  // visible — we don't want to spin up a live stream for a 5-pixel sliver.
   useEffect(() => {
     const observer = new IntersectionObserver(
       (entries) => {
-        setVisibleIds((prev) => {
+        setVisibleKeys((prev) => {
           const next = new Set(prev);
           for (const entry of entries) {
-            const id = Number((entry.target as HTMLElement).dataset.printerId);
-            if (!Number.isFinite(id)) continue;
-            if (entry.isIntersecting) next.add(id);
-            else next.delete(id);
+            const key = (entry.target as HTMLElement).dataset.tileKey;
+            if (!key) continue;
+            if (entry.isIntersecting) next.add(key);
+            else next.delete(key);
           }
           return next;
         });
@@ -200,35 +276,30 @@ export function CameraWall({
       { threshold: 0.4 },
     );
 
-    for (const [, el] of tileRefs.current) {
-      if (el) observer.observe(el);
+    for (const [key, el] of tileRefs.current) {
+      if (el && wallTiles.some((wt) => wt.tileKey === key)) observer.observe(el);
     }
     return () => observer.disconnect();
-  }, [printers]);
+  }, [wallTiles]);
 
-  // Live slot allocation: visible tiles get live up to `maxLive`, in printer
-  // list order so the assignment is stable. Visible-but-over-cap fall back to
-  // snapshot polling. Off-screen tiles render paused (no network). Disconnected
-  // printers also render paused regardless of visibility — there's nothing to
-  // stream and burning a live-budget slot on them would starve a working tile.
-  const modeByPrinter = useMemo(() => {
-    const map = new Map<number, CameraTileMode>();
+  const modeByTile = useMemo(() => {
+    const map = new Map<string, CameraTileMode>();
     let liveBudget = Math.max(0, maxLive);
-    for (const p of printers) {
-      const connected = statusByPrinter.get(p.id)?.connected ?? false;
-      if (!visibleIds.has(p.id) || !connected) {
-        map.set(p.id, 'paused');
+    for (const item of wallTiles) {
+      const connected = statusByPrinter.get(item.printer.id)?.connected ?? false;
+      if (!visibleKeys.has(item.tileKey) || !connected) {
+        map.set(item.tileKey, 'paused');
         continue;
       }
       if (liveBudget > 0) {
-        map.set(p.id, 'live');
+        map.set(item.tileKey, 'live');
         liveBudget -= 1;
       } else {
-        map.set(p.id, 'snapshot');
+        map.set(item.tileKey, 'snapshot');
       }
     }
     return map;
-  }, [printers, visibleIds, maxLive, statusByPrinter]);
+  }, [wallTiles, visibleKeys, maxLive, statusByPrinter]);
 
   if (printers.length === 0) {
     return (
@@ -243,9 +314,9 @@ export function CameraWall({
       <div className="flex items-center justify-between text-xs text-bambu-gray">
         <span>
           {t('printers.camWall.summary', {
-            live: Array.from(modeByPrinter.values()).filter((m) => m === 'live').length,
-            snap: Array.from(modeByPrinter.values()).filter((m) => m === 'snapshot').length,
-            total: printers.length,
+            live: Array.from(modeByTile.values()).filter((m) => m === 'live').length,
+            snap: Array.from(modeByTile.values()).filter((m) => m === 'snapshot').length,
+            total: wallTiles.length,
           })}
         </span>
         {/* Not merely hidden — a kiosk wall must not carry a focusable control
@@ -337,6 +408,39 @@ export function CameraWall({
                   {t('printers.camWall.settings.statusOverlayHint')}
                 </span>
               </div>
+              {anyPrinterHasExternal && (
+                <div className="space-y-1">
+                  <span className="block text-xs font-medium text-white">
+                    {t('printers.camWall.settings.cameraSource', 'Camera source')}
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label={t('printers.camWall.settings.cameraSource', 'Camera source')}
+                    className="flex overflow-hidden rounded-md border border-bambu-dark-tertiary"
+                  >
+                    {CAMERA_SOURCE_MODES.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        role="radio"
+                        aria-checked={cameraSource === m}
+                        onClick={() => setCameraSource(m)}
+                        className={`flex-1 px-2 py-1 text-xs ${
+                          cameraSource === m
+                            ? 'bg-bambu-green text-black font-semibold'
+                            : 'bg-bambu-dark text-white hover:bg-bambu-dark-tertiary'
+                        }`}
+                      >
+                        {m === 'chamber'
+                          ? t('camera.sourceChamber', 'Chamber')
+                          : m === 'external'
+                            ? t('camera.sourceExternal', 'External')
+                            : t('camera.sourceBoth', 'Both')}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
               {showControls && onChangeControlsMode && (
                 <div className="space-y-1">
                   <span className="block text-xs font-medium text-white">
@@ -376,21 +480,24 @@ export function CameraWall({
       </div>
 
       <div className={`grid gap-3 ${camWallGridClasses(tileSize)}`} data-testid="camwall-grid">
-        {printers.map((p) => {
-          const mode = modeByPrinter.get(p.id) ?? 'paused';
+        {wallTiles.map((item) => {
+          const p = item.printer;
+          const mode = modeByTile.get(item.tileKey) ?? 'paused';
           const status = statusByPrinter.get(p.id);
           return (
             <div
-              key={p.id}
+              key={item.tileKey}
               ref={(el) => {
-                tileRefs.current.set(p.id, el);
+                tileRefs.current.set(item.tileKey, el);
               }}
               data-printer-id={p.id}
+              data-tile-key={item.tileKey}
               className="group/tile relative"
             >
               <CameraTile
                 printerId={p.id}
-                printerName={p.name}
+                printerName={item.displayName}
+                source={item.source}
                 cameraRotation={p.camera_rotation}
                 mode={mode}
                 snapshotIntervalMs={snapshotIntervalSec * 1000}
@@ -414,8 +521,34 @@ export function CameraWall({
                 awaitingPlateClear={statusByPrinter.get(p.id)?.awaiting_plate_clear ?? false}
                 temperatures={statusByPrinter.get(p.id)?.temperatures ?? status?.temperatures ?? null}
                 amsTrays={statusByPrinter.get(p.id)?.ams_trays}
-                onClick={onTileClick ? () => onTileClick(p.id, p.name) : undefined}
+                onClick={
+                  onTileClick
+                    ? () => (item.source === 'external' ? onTileClick(p.id, p.name, 'external') : onTileClick(p.id, p.name))
+                    : undefined
+                }
               />
+              {settingsEnabled && item.hasExternal && cameraSource !== 'both' && (
+                <div className="absolute left-2 bottom-2 z-10 inline-flex items-center rounded bg-black/75 p-0.5 border border-white/15 text-[10px] opacity-0 transition-opacity focus-within:opacity-100 group-hover/tile:opacity-100 [@media(hover:none)]:opacity-100">
+                  <button
+                    type="button"
+                    onClick={() => setTileSourceOverrides((prev) => ({ ...prev, [p.id]: 'chamber' }))}
+                    className={`px-1.5 py-0.5 rounded font-medium ${
+                      item.source === 'chamber' ? 'bg-bambu-green text-black' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Chamber
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTileSourceOverrides((prev) => ({ ...prev, [p.id]: 'external' }))}
+                    className={`px-1.5 py-0.5 rounded font-medium ${
+                      item.source === 'external' ? 'bg-bambu-green text-black' : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    External
+                  </button>
+                </div>
+              )}
               {/* Beside the tile, not in it: the tile is a button. Shown on
                   hover or focus where there is a pointer, always on a touch
                   screen, which has no hover. */}
