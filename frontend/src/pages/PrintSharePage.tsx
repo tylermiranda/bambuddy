@@ -4,8 +4,8 @@
  * `/share/{publicId}` — no Bambuddy login. Shows live camera + progress while
  * the share is active, then an end-cap with the project link when the print ends.
  */
-import { useEffect, useMemo } from 'react';
-import { useParams } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ExternalLink, Layers, Clock, Timer, Thermometer } from 'lucide-react';
@@ -21,7 +21,11 @@ function formatHexColor(raw: string | null | undefined): string {
 
 export function PrintSharePage() {
   const { publicId = '' } = useParams<{ publicId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { t } = useTranslation();
+  const [cameraSource, setCameraSource] = useState<'chamber' | 'external'>(() =>
+    searchParams.get('source') === 'external' ? 'external' : 'chamber',
+  );
 
   const { data: share, isError, error } = useQuery({
     queryKey: ['printSharePublic', publicId],
@@ -66,10 +70,24 @@ export function PrintSharePage() {
     };
   }, [share, status, t]);
 
+  const hasExternalCamera = Boolean(status?.has_external_camera ?? share?.has_external_camera);
+  const effectiveSource: 'chamber' | 'external' = cameraSource === 'external' && hasExternalCamera ? 'external' : cameraSource;
+
   const streamUrl = useMemo(() => {
     if (!active || !printerId) return null;
-    return `/api/v1/printers/${printerId}/camera/stream?fps=12&t=${imageKey}&token=${encodeURIComponent(token)}`;
-  }, [active, printerId, imageKey, token]);
+    const sourceQuery = effectiveSource === 'external' ? '&source=external' : '';
+    return `/api/v1/printers/${printerId}/camera/stream?fps=12${sourceQuery}&t=${imageKey}&token=${encodeURIComponent(token)}`;
+  }, [active, printerId, effectiveSource, imageKey, token]);
+
+  const handleSelectCameraSource = (next: 'chamber' | 'external') => {
+    setCameraSource(next);
+    setSearchParams((prev) => {
+      const updated = new URLSearchParams(prev);
+      if (next === 'external') updated.set('source', 'external');
+      else updated.delete('source');
+      return updated;
+    }, { replace: true });
+  };
 
   if (!publicId) {
     return (
@@ -158,14 +176,38 @@ export function PrintSharePage() {
       )}
 
       {active && (
-        <div className="absolute top-4 left-4 z-10 flex items-center gap-2">
-          <span className={`px-2.5 py-1 rounded-full text-xs font-semibold uppercase tracking-wider shadow ${stateBadge.cls}`}>
-            {stateBadge.label}
-          </span>
-          {!share.end_with_print && (
-            <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-black/60 text-zinc-300 border border-white/10">
-              {t('printShare.permanentBadge', 'Live Printer Status')}
+        <div className="absolute top-4 left-4 right-4 z-10 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className={`px-2.5 py-1 rounded-full text-xs font-semibold uppercase tracking-wider shadow ${stateBadge.cls}`}>
+              {stateBadge.label}
             </span>
+            {!share.end_with_print && (
+              <span className="px-2.5 py-1 rounded-full text-xs font-medium bg-black/60 text-zinc-300 border border-white/10">
+                {t('printShare.permanentBadge', 'Live Printer Status')}
+              </span>
+            )}
+          </div>
+          {hasExternalCamera && (
+            <div className="inline-flex items-center rounded-full bg-black/65 p-0.5 border border-white/15 text-xs backdrop-blur-sm">
+              <button
+                type="button"
+                onClick={() => handleSelectCameraSource('chamber')}
+                className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
+                  effectiveSource === 'chamber' ? 'bg-emerald-500 text-black' : 'text-zinc-300 hover:text-white'
+                }`}
+              >
+                Chamber
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectCameraSource('external')}
+                className={`px-2.5 py-1 rounded-full font-medium transition-colors ${
+                  effectiveSource === 'external' ? 'bg-emerald-500 text-black' : 'text-zinc-300 hover:text-white'
+                }`}
+              >
+                External
+              </button>
+            </div>
           )}
         </div>
       )}

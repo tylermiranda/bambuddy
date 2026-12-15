@@ -7,6 +7,7 @@
  * survives only as the default a browser starts from.
  */
 export type CameraViewMode = 'window' | 'embedded';
+export type CameraSource = 'chamber' | 'external';
 
 /** The mode the last camera button click chose, in this browser. */
 const CAMERA_VIEW_MODE_KEY = 'cameraViewMode';
@@ -71,7 +72,7 @@ export function isStandaloneWebApp(): boolean {
  * so the browser copies sessionStorage -- which is where the auth token lives
  * -- into the new window. Without it the camera page loads unauthenticated.
  */
-export function openCameraWindow(printerId: number): boolean {
+export function openCameraWindow(printerId: number, source?: CameraSource): boolean {
   let state: { width?: number; height?: number; left?: number; top?: number } = {
     width: 640,
     height: 400,
@@ -97,9 +98,12 @@ export function openCameraWindow(printerId: number): boolean {
     .filter(Boolean)
     .join(',');
 
+  const url = source === 'external' ? `/camera/${printerId}?source=external` : `/camera/${printerId}`;
+  const windowName = source === 'external' ? `camera-${printerId}-external` : `camera-${printerId}`;
+
   // False when a popup blocker stopped it, so a caller closing the overlay it
   // came from can leave the camera where it was.
-  return window.open(`/camera/${printerId}`, `camera-${printerId}`, features) !== null;
+  return window.open(url, windowName, features) !== null;
 }
 
 /**
@@ -115,7 +119,7 @@ const CAMERA_CHANNEL = 'bambuddy-camera';
 const TAB_ID_KEY = 'bambuddyTabId';
 
 type PopInMessage =
-  | { type: 'pop-in-offer'; requestId: string; printerId: number; printerName: string }
+  | { type: 'pop-in-offer'; requestId: string; printerId: number; printerName: string; source?: CameraSource }
   | { type: 'pop-in-candidate'; requestId: string; tabId: string; instanceId: string }
   | { type: 'pop-in-claim'; requestId: string; instanceId: string; deadline: number }
   | { type: 'pop-in-done'; requestId: string }
@@ -165,18 +169,19 @@ export function readOpenerTabId(): string | null {
  */
 export function listenForCameraPopIn(
   tabId: string,
-  open: (printerId: number, printerName: string) => void,
+  open: (printerId: number, printerName: string, source?: CameraSource) => void,
   canShow: (printerId: number) => Promise<boolean> = async () => true,
 ): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => {};
   const channel = new BroadcastChannel(CAMERA_CHANNEL);
   let closed = false;
   const instanceId = randomId('i');
-  const offers = new Map<string, { printerId: number; printerName: string }>();
+  const offers = new Map<string, { printerId: number; printerName: string; source?: CameraSource }>();
   channel.onmessage = async (event: MessageEvent<PopInMessage>) => {
     const msg = event.data;
     if (msg?.type === 'pop-in-offer' && Number.isInteger(msg.printerId) && msg.printerId > 0) {
-      offers.set(msg.requestId, { printerId: msg.printerId, printerName: String(msg.printerName ?? '') });
+      const offerSource: CameraSource | undefined = msg.source === 'external' ? 'external' : msg.source === 'chamber' ? 'chamber' : undefined;
+      offers.set(msg.requestId, { printerId: msg.printerId, printerName: String(msg.printerName ?? ''), source: offerSource });
       channel.postMessage({ type: 'pop-in-candidate', requestId: msg.requestId, tabId, instanceId } satisfies PopInMessage);
     } else if (msg?.type === 'pop-in-claim') {
       if (msg.instanceId !== instanceId) return;
@@ -197,7 +202,11 @@ export function listenForCameraPopIn(
       // A claim that reaches a throttled background tab after the window
       // gave up would show the camera twice: the window kept its own.
       if (!(Date.now() <= msg.deadline)) return;
-      open(offer.printerId, offer.printerName);
+      if (offer.source === 'external') {
+        open(offer.printerId, offer.printerName, 'external');
+      } else {
+        open(offer.printerId, offer.printerName);
+      }
       channel.postMessage({ type: 'pop-in-done', requestId: msg.requestId } satisfies PopInMessage);
     } else if (msg?.type === 'pop-in-done') {
       // Another tab took it; an offer this one was not claimed for is over.
@@ -219,7 +228,7 @@ export function requestCameraPopIn(
   printerId: number,
   printerName: string,
   preferredTabId: string | null,
-  { answerMs = 400, doneMs = 3000 }: { answerMs?: number; doneMs?: number } = {},
+  { answerMs = 400, doneMs = 3000, source }: { answerMs?: number; doneMs?: number; source?: CameraSource } = {},
 ): Promise<boolean> {
   if (typeof BroadcastChannel === 'undefined') return Promise.resolve(false);
   const channel = new BroadcastChannel(CAMERA_CHANNEL);
@@ -263,6 +272,10 @@ export function requestCameraPopIn(
       }
     };
     timer = setTimeout(claimNext, answerMs);
-    channel.postMessage({ type: 'pop-in-offer', requestId, printerId, printerName } satisfies PopInMessage);
+    channel.postMessage(
+      (source === 'external'
+        ? { type: 'pop-in-offer', requestId, printerId, printerName, source: 'external' }
+        : { type: 'pop-in-offer', requestId, printerId, printerName }) satisfies PopInMessage,
+    );
   });
 }

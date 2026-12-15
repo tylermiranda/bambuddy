@@ -2,7 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { X, RefreshCw, AlertTriangle, Maximize2, Minimize2, GripVertical, WifiOff, ZoomIn, ZoomOut, Fullscreen, Minimize, Stethoscope, ExternalLink, Layers } from 'lucide-react';
-import { api, getAuthToken, withStreamToken } from '../api/client';
+import { api, getAuthToken, getStreamToken, withStreamToken } from '../api/client';
 import { useToast } from '../contexts/ToastContext';
 import { useAuth } from '../contexts/AuthContext';
 import { ChamberLight } from './icons/ChamberLight';
@@ -59,7 +59,16 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
-  const { hasPermission } = useAuth();
+  const { hasPermission, authEnabled, user } = useAuth();
+
+  const { data: streamTokenData } = useQuery({
+    queryKey: ['camera-stream-token', user?.id ?? null],
+    queryFn: () => api.getCameraStreamToken(),
+    enabled: authEnabled && !!user && hasPermission('camera:view'),
+    staleTime: 50 * 60 * 1000,
+  });
+  const streamTokenValue = streamTokenData?.token ?? getStreamToken();
+  const waitingForStreamToken = authEnabled && !streamTokenValue;
 
   const [currentSource, setCurrentSource] = useState<'chamber' | 'external' | undefined>(source);
   useEffect(() => {
@@ -140,6 +149,9 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
   const countdownIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const stallCheckIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const stallStrikesRef = useRef(0);
+  const effectiveSourceRef = useRef<'chamber' | 'external'>(effectiveSource);
+  effectiveSourceRef.current = effectiveSource;
 
   const [showSkipObjectsModal, setShowSkipObjectsModal] = useState(false);
   // Modal opens from the error-state "Diagnose" button when the user
@@ -199,14 +211,13 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
   const stopSentRef = useRef(false);
   useEffect(() => {
     stopSentRef.current = false;
-    const stopUrl = `/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}`;
-
     const sendStopOnce = () => {
       if (printerId > 0 && !stopSentRef.current) {
         stopSentRef.current = true;
         const headers: Record<string, string> = {};
         const token = getAuthToken();
         if (token) headers['Authorization'] = `Bearer ${token}`;
+        const stopUrl = `/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}&source=${effectiveSourceRef.current}`;
         fetch(stopUrl, { method: 'POST', keepalive: true, headers }).catch(() => {});
       }
     };
@@ -219,13 +230,15 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     };
   }, [printerId, viewerId]);
 
-  // Auto-hide loading after timeout
+  // Keep loading spinner visible until the first MJPEG frame triggers onLoad
+  // (external 2K RTSP streams can take 3-8s to finish probing on cold start).
   useEffect(() => {
-    if (streamLoading) {
-      const timer = setTimeout(() => setStreamLoading(false), 3000);
+    if (streamLoading && !waitingForStreamToken) {
+      const fallbackMs = effectiveSource === 'external' ? 15000 : 8000;
+      const timer = setTimeout(() => setStreamLoading(false), fallbackMs);
       return () => clearTimeout(timer);
     }
-  }, [streamLoading, imageKey]);
+  }, [streamLoading, imageKey, effectiveSource, waitingForStreamToken]);
 
   // Auto-reconnect logic
   const attemptReconnect = useCallback(() => {
@@ -263,9 +276,9 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     }, delay);
   }, [reconnectAttempts]);
 
-  // Stall detection
+  // Stall detection (scoped to active camera source, requiring 2 consecutive strikes)
   useEffect(() => {
-    if (streamLoading || isReconnecting || isMinimized) {
+    if (streamLoading || isReconnecting || isMinimized || waitingForStreamToken) {
       if (stallCheckIntervalRef.current) {
         clearInterval(stallCheckIntervalRef.current);
         stallCheckIntervalRef.current = null;
@@ -273,17 +286,26 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
       return;
     }
 
+    stallStrikesRef.current = 0;
     stallCheckIntervalRef.current = setInterval(async () => {
       try {
-        const status = await api.getCameraStatus(printerId);
-        if (status.stalled || (!status.active && !streamError)) {
-          if (stallCheckIntervalRef.current) {
-            clearInterval(stallCheckIntervalRef.current);
-            stallCheckIntervalRef.current = null;
-          }
-          setStreamLoading(false);
-          attemptReconnect();
+        const camStatus = await api.getCameraStatus(printerId, effectiveSource);
+        const bad = camStatus.stalled || (!camStatus.active && !streamError);
+        if (!bad) {
+          stallStrikesRef.current = 0;
+          return;
         }
+        stallStrikesRef.current += 1;
+        if (stallStrikesRef.current < 2) {
+          return;
+        }
+        stallStrikesRef.current = 0;
+        if (stallCheckIntervalRef.current) {
+          clearInterval(stallCheckIntervalRef.current);
+          stallCheckIntervalRef.current = null;
+        }
+        setStreamLoading(false);
+        attemptReconnect();
       } catch {
         // Ignore errors
       }
@@ -295,7 +317,7 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
         stallCheckIntervalRef.current = null;
       }
     };
-  }, [streamLoading, streamError, isReconnecting, isMinimized, printerId, attemptReconnect]);
+  }, [streamLoading, streamError, isReconnecting, isMinimized, waitingForStreamToken, printerId, effectiveSource, attemptReconnect]);
 
   // Fullscreen change listener
   useEffect(() => {
@@ -483,6 +505,7 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     setStreamLoading(false);
     setStreamError(false);
     setReconnectAttempts(0);
+    stallStrikesRef.current = 0;
     setIsReconnecting(false);
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
@@ -492,6 +515,7 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     setStreamLoading(true);
     setStreamError(false);
     setReconnectAttempts(0);
+    stallStrikesRef.current = 0;
     setIsReconnecting(false);
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
@@ -499,7 +523,7 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     const stopHeaders: Record<string, string> = {};
     const stopToken = getAuthToken();
     if (stopToken) stopHeaders['Authorization'] = `Bearer ${stopToken}`;
-    fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}`, { method: 'POST', headers: stopHeaders }).catch(() => {});
+    fetch(`/api/v1/printers/${printerId}/camera/stop?viewer=${viewerId}&source=${effectiveSource}`, { method: 'POST', headers: stopHeaders }).catch(() => {});
 
     if (imgRef.current) imgRef.current.src = '';
     setTimeout(() => setImageKey(Date.now()), 100);
@@ -507,6 +531,9 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
 
   const handleToggleSource = (newSource: 'chamber' | 'external') => {
     if (newSource === effectiveSource) return;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+    stallStrikesRef.current = 0;
     setCurrentSource(newSource);
     setImageKey(Date.now());
     setStreamLoading(true);
@@ -620,7 +647,12 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
     }
   }, [isDragging, isResizing, dragOffset, minY]);
 
-  const streamUrl = withStreamToken(`/api/v1/printers/${printerId}/camera/stream?fps=15&source=${effectiveSource}&t=${imageKey}&viewer=${viewerId}`);
+  const baseStreamPath = `/api/v1/printers/${printerId}/camera/stream?fps=15&source=${effectiveSource}&t=${imageKey}&viewer=${viewerId}`;
+  const streamUrl = waitingForStreamToken
+    ? ''
+    : streamTokenValue
+      ? `${baseStreamPath}&token=${encodeURIComponent(streamTokenValue)}`
+      : withStreamToken(baseStreamPath);
   // The img gets its src from here, at commit, never from a prop (#3431).
   const attachImg = useStreamImgRef(imgRef, streamUrl);
 
@@ -736,7 +768,7 @@ export function EmbeddedCameraViewer({ printerId, printerName, source, viewerInd
             <button
               onClick={() => {
                 // The overlay stays when a popup blocker stopped the window.
-                if (openCameraWindow(printerId)) onClose();
+                if (openCameraWindow(printerId, effectiveSource)) onClose();
               }}
               className="p-1 hover:bg-bambu-dark-tertiary rounded"
               title={t('camera.popOut')}

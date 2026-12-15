@@ -46,7 +46,7 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
   const { hasPermission, authEnabled, user } = useAuth();
   const { printerId } = useParams<{ printerId: string }>();
   const id = parseInt(printerId || '0', 10);
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const fpsParam = parseInt(searchParams.get('fps') || '15', 10);
   const fps = Math.min(Math.max(isNaN(fpsParam) ? 15 : fpsParam, 1), 30);
 
@@ -63,7 +63,11 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
   const streamTokenValue = streamTokenData?.token ?? getStreamToken();
 
   const [streamMode, setStreamMode] = useState<'stream' | 'snapshot'>('stream');
-  const [cameraSource, setCameraSource] = useState<'chamber' | 'external'>('chamber');
+  const [cameraSource, setCameraSource] = useState<'chamber' | 'external'>(() =>
+    searchParams.get('source') === 'external' ? 'external' : 'chamber',
+  );
+  const cameraSourceRef = useRef<'chamber' | 'external'>(cameraSource);
+  cameraSourceRef.current = cameraSource;
   const [showSkipObjectsModal, setShowSkipObjectsModal] = useState(false);
   const [showDiagnoseModal, setShowDiagnoseModal] = useState(false);
   const [streamError, setStreamError] = useState(false);
@@ -156,7 +160,6 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
   const stopSentRef = useRef(false);
 
   useEffect(() => {
-    const stopUrl = `/api/v1/printers/${id}/camera/stop?viewer=${viewerId}`;
     stopSentRef.current = false;
 
     const sendStopOnce = () => {
@@ -165,6 +168,7 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
         const headers: Record<string, string> = {};
         const token = getAuthToken();
         if (token) headers['Authorization'] = `Bearer ${token}`;
+        const stopUrl = `/api/v1/printers/${id}/camera/stop?viewer=${viewerId}&source=${cameraSourceRef.current}`;
         fetch(stopUrl, { method: 'POST', keepalive: true, headers }).catch(() => {});
       }
     };
@@ -183,16 +187,16 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
     };
   }, [id, viewerId]);
 
-  // Auto-hide loading after timeout
+  // Keep loading spinner visible until the first frame arrives (with generous fallback for 2K RTSP).
   useEffect(() => {
     if (streamLoading && !transitioning) {
-      const timeout = streamMode === 'stream' ? 3000 : 20000;
+      const timeout = streamMode === 'stream' ? (cameraSource === 'external' ? 15000 : 8000) : 20000;
       const timer = setTimeout(() => {
         setStreamLoading(false);
       }, timeout);
       return () => clearTimeout(timer);
     }
-  }, [streamMode, streamLoading, imageKey, transitioning]);
+  }, [streamMode, cameraSource, streamLoading, imageKey, transitioning]);
 
   // Fullscreen change listener - refresh stream after fullscreen transition
   useEffect(() => {
@@ -322,7 +326,7 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
     stallStrikesRef.current = 0;
     stallCheckIntervalRef.current = setInterval(async () => {
       try {
-        const status = await api.getCameraStatus(id);
+        const status = await api.getCameraStatus(id, cameraSource);
         // A "bad" read is: backend reports stall (no frames for 10+ seconds),
         // OR the stream is no longer active (process died).
         const bad = status.stalled || (!status.active && !streamError);
@@ -355,7 +359,7 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
         stallCheckIntervalRef.current = null;
       }
     };
-  }, [streamMode, streamLoading, streamError, isReconnecting, transitioning, id, attemptReconnect]);
+  }, [streamMode, cameraSource, streamLoading, streamError, isReconnecting, transitioning, id, attemptReconnect]);
 
   const handleStreamError = (e: React.SyntheticEvent<HTMLImageElement>) => {
     // Clearing the src (reconnect, restart, mode switch) fires error with an empty src.
@@ -420,13 +424,40 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
     }
   };
 
-  const stopStream = () => {
+  const stopStream = (sourceToStop: 'chamber' | 'external' = cameraSource) => {
     if (id > 0) {
       const headers: Record<string, string> = {};
       const token = getAuthToken();
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      fetch(`/api/v1/printers/${id}/camera/stop?viewer=${viewerId}`, { method: 'POST', headers }).catch(() => {});
+      fetch(`/api/v1/printers/${id}/camera/stop?viewer=${viewerId}&source=${sourceToStop}`, { method: 'POST', headers }).catch(() => {});
     }
+  };
+
+  const switchCameraSource = (nextSource: 'chamber' | 'external') => {
+    if (nextSource === cameraSource || transitioning) return;
+    setTransitioning(true);
+    setStreamLoading(true);
+    setStreamError(false);
+    setReconnectAttempts(0);
+    snapshotRetriedRef.current = false;
+    stallStrikesRef.current = 0;
+    setIsReconnecting(false);
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
+    if (imgRef.current) {
+      imgRef.current.src = '';
+    }
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (nextSource === 'external') next.set('source', 'external');
+      else next.delete('source');
+      return next;
+    }, { replace: true });
+    setTimeout(() => {
+      setCameraSource(nextSource);
+      setImageKey(Date.now());
+      setTransitioning(false);
+    }, 50);
   };
 
   const switchToMode = (newMode: 'stream' | 'snapshot') => {
@@ -712,7 +743,7 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
   const [popInPending, setPopInPending] = useState(false);
   const popIn = async () => {
     setPopInPending(true);
-    const moved = await requestCameraPopIn(id, printer?.name ?? '', openerTabId);
+    const moved = await requestCameraPopIn(id, printer?.name ?? '', openerTabId, { source: cameraSource });
     setPopInPending(false);
     if (!moved) {
       showToast(t('camera.popInNoTab'), 'warning');
@@ -780,11 +811,8 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
             <div className="inline-flex items-center bg-bambu-dark-secondary rounded p-0.5 border border-bambu-dark-tertiary text-xs">
               <button
                 type="button"
-                onClick={() => {
-                  setCameraSource('chamber');
-                  setImageKey(Date.now());
-                }}
-                disabled={isDisabled}
+                onClick={() => switchCameraSource('chamber')}
+                disabled={transitioning || isReconnecting}
                 className={`px-2.5 py-1 text-xs rounded transition-colors ${
                   cameraSource === 'chamber'
                     ? 'bg-bambu-green text-white shadow-sm'
@@ -795,11 +823,8 @@ function CameraView({ onPoppedIn }: { onPoppedIn: () => void }) {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setCameraSource('external');
-                  setImageKey(Date.now());
-                }}
-                disabled={isDisabled}
+                onClick={() => switchCameraSource('external')}
+                disabled={transitioning || isReconnecting}
                 className={`px-2.5 py-1 text-xs rounded transition-colors ${
                   cameraSource === 'external'
                     ? 'bg-bambu-green text-white shadow-sm'

@@ -24,7 +24,7 @@ import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-route
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Maximize2, Minimize2, Monitor } from 'lucide-react';
-import { CameraWall, type CameraWallStatus } from '../components/CameraWall';
+import { CameraWall, type CameraWallSourceMode, type CameraWallStatus } from '../components/CameraWall';
 import { CAM_WALL_TILE_SIZES, DEFAULT_CAM_WALL_TILE_SIZE } from '../components/camWallTileSize';
 import { type CameraTileStatusMode } from '../components/CameraTile';
 import { savedCamWallControlsMode, saveCamWallControlsMode } from '../components/camWallControls';
@@ -135,6 +135,10 @@ export function CamWallPage() {
     return allowed.includes(requested as CameraTileStatusMode)
       ? (requested as CameraTileStatusMode)
       : 'compact';
+  });
+  const [cameraSource, setCameraSource] = useState<CameraWallSourceMode>(() => {
+    const requested = searchParams.get('source') ?? localStorage.getItem('camWallCameraSource');
+    return requested === 'external' || requested === 'both' || requested === 'chamber' ? requested : 'chamber';
   });
 
   // The MJPEG <img> tags cannot send an Authorization header, so they carry the
@@ -308,12 +312,21 @@ export function CamWallPage() {
           saveCamWallControlsMode(next);
         }}
         timeFormat={uiSettings?.time_format || 'system'}
+        cameraSource={cameraSource}
+        onChangeCameraSource={(next) => {
+          setCameraSource(next);
+          localStorage.setItem('camWallCameraSource', next);
+        }}
         // A home-screen web app has no second window: the camera opens in
         // place and its back button returns here (#3419).
         onTileClick={
           kiosk
             ? undefined
-            : (id) => (isStandaloneWebApp() ? navigate(`/camera/${id}`) : window.open(`/camera/${id}`, `camera-${id}`))
+            : (id, _name, src) => {
+                const targetUrl = src === 'external' ? `/camera/${id}?source=external` : `/camera/${id}`;
+                const winName = src === 'external' ? `camera-${id}-external` : `camera-${id}`;
+                return isStandaloneWebApp() ? navigate(targetUrl) : window.open(targetUrl, winName);
+              }
         }
         // Writes to the same localStorage keys the Printers page reads, so a
         // change made here follows the user back there. A kiosk wall hides the
