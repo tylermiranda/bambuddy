@@ -169,7 +169,8 @@ ViewerId = Annotated[str | None, Query(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 # Safari keeps an MJPEG <img> connection open after the viewer is gone, whatever
 # the frontend does to the element, and that connection kept the camera (and
 # its ffmpeg) running as a subscriber until the tab closed.
-_viewer_stops: dict[tuple[int, str, str], set[asyncio.Event]] = {}
+_viewer_stops: dict[tuple[int, str], set[asyncio.Event]] = {}
+_viewer_event_sources: dict[asyncio.Event, str] = {}
 
 
 @contextlib.contextmanager
@@ -178,12 +179,14 @@ def _viewer_stream(printer_id: int, viewer: str | None, source: str = "chamber")
     if not viewer:
         yield None
         return
-    key = (printer_id, viewer, source)
+    key = (printer_id, viewer)
     event = asyncio.Event()
     _viewer_stops.setdefault(key, set()).add(event)
+    _viewer_event_sources[event] = source
     try:
         yield event
     finally:
+        _viewer_event_sources.pop(event, None)
         events = _viewer_stops.get(key)
         if events is not None:
             events.discard(event)
@@ -193,13 +196,24 @@ def _viewer_stream(printer_id: int, viewer: str | None, source: str = "chamber")
 
 def _stop_viewer_streams(printer_id: int, viewer: str, source: str | None = None) -> int:
     """End the streams a viewer has open on a printer (optionally scoped by source); how many there were."""
-    sources = (source,) if source in ("chamber", "external") else ("chamber", "external")
-    events: set[asyncio.Event] = set()
-    for src in sources:
-        events.update(_viewer_stops.pop((printer_id, viewer, src), set()))
-    for event in events:
+    key = (printer_id, viewer)
+    registered = _viewer_stops.get(key)
+    if not registered:
+        return 0
+    if source in ("chamber", "external"):
+        matched = {ev for ev in registered if _viewer_event_sources.get(ev) == source}
+        for ev in matched:
+            registered.discard(ev)
+            _viewer_event_sources.pop(ev, None)
+        if not registered:
+            _viewer_stops.pop(key, None)
+    else:
+        matched = set(_viewer_stops.pop(key, set()))
+        for ev in matched:
+            _viewer_event_sources.pop(ev, None)
+    for event in matched:
         event.set()
-    return len(events)
+    return len(matched)
 
 
 # How much of a streaming ffmpeg's stderr to retain: enough for the input
