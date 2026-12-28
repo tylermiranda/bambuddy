@@ -22,7 +22,9 @@ prune hasn't removed it yet, so the age limit is the URL's expiry.
 
 from __future__ import annotations
 
+import io
 import logging
+import os
 import re
 import secrets
 import time
@@ -42,6 +44,9 @@ _MAX_AGE_SECONDS = 3 * 24 * 60 * 60  # 3 days
 # to exactly 32 URL-safe base64 characters.
 _TOKEN_BYTES = 24
 _FILENAME_RE = re.compile(r"[a-z0-9_]+_\d{8}_\d{6}_[A-Za-z0-9_-]{32}\.jpg")
+_LIVE_ACTIVITY_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32}")
+_LIVE_ACTIVITY_FILENAME_RE = re.compile(r"la_[A-Za-z0-9_-]{32}\.jpg")
+_LIVE_ACTIVITY_MAX_BYTES = 900_000
 
 
 def notification_photos_dir() -> Path:
@@ -84,13 +89,71 @@ def save_notification_photo(image_data: bytes, event_type: str) -> str:
     return filename
 
 
+def normalize_live_activity_jpeg(image_data: bytes, max_bytes: int = _LIVE_ACTIVITY_MAX_BYTES) -> bytes:
+    """Ensure a Live Activity camera snapshot fits within Notify!'s 1 MB photo ceiling."""
+    if len(image_data) <= max_bytes:
+        return image_data
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image_data)) as img:
+        rgb = img.convert("RGB")
+        rgb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        for quality in (82, 72, 60, 48):
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= max_bytes:
+                return data
+        rgb.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=50, optimize=True)
+        return buf.getvalue()
+
+
+def save_live_activity_photo(image_data: bytes, token: str) -> str:
+    """Atomically write/refresh a Live Activity snapshot at ``la_<token>.jpg``.
+
+    Runs synchronously — callers on the async path should wrap this in
+    ``asyncio.to_thread``. Atomic ``os.replace`` prevents concurrent iOS
+    fetches from reading a partially written JPEG.
+    """
+    if not _LIVE_ACTIVITY_TOKEN_RE.fullmatch(token):
+        raise ValueError("Invalid Live Activity photo token")
+    normalized = normalize_live_activity_jpeg(image_data)
+    directory = notification_photos_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    _prune_old_photos(directory)
+
+    filename = f"la_{token}.jpg"
+    target = directory / filename  # SEC-PATH-OK: token validated by strict regex above
+    tmp_path = directory / f".la_{token}_{secrets.token_hex(4)}.tmp"  # SEC-PATH-OK
+    try:
+        tmp_path.write_bytes(normalized)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return filename
+
+
+def has_live_activity_photo(token: str) -> bool:
+    """Return True when ``la_<token>.jpg`` exists and is still within expiry."""
+    if not _LIVE_ACTIVITY_TOKEN_RE.fullmatch(token):
+        return False
+    return find_notification_photo(f"la_{token}.jpg") is not None
+
+
 def find_notification_photo(filename: str) -> Path | None:
     """Resolve *filename* under the notification photos dir.
 
-    None unless it has the exact shape ``save_notification_photo`` produces,
-    exists, and is younger than ``_MAX_AGE_SECONDS``.
+    None unless it has the exact shape ``save_notification_photo`` or
+    ``save_live_activity_photo`` produces, exists, and is younger than
+    ``_MAX_AGE_SECONDS``.
     """
-    if not _FILENAME_RE.fullmatch(filename):
+    if not (_FILENAME_RE.fullmatch(filename) or _LIVE_ACTIVITY_FILENAME_RE.fullmatch(filename)):
         return None
     try:
         candidate = safe_join_under(notification_photos_dir(), filename, http=False)

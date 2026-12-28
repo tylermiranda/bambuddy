@@ -7,7 +7,9 @@ never blindly repeat a push-to-start and consume another of the five device slot
 """
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import logging
 from dataclasses import dataclass, replace
@@ -24,6 +26,7 @@ from backend.app.models.notification_live_activity import NotificationLiveActivi
 from backend.app.models.printer import Printer
 from backend.app.services.notify_client import NotifyClient, NotifyError, _https_url
 from backend.app.services.notify_worker import NotifyWorkerLifecycle
+from backend.app.utils.notification_photos import has_live_activity_photo, save_live_activity_photo
 
 logger = logging.getLogger(__name__)
 _RUNNING = {"RUNNING", "PRINTING", "PAUSE", "PREPARE", "SLICING"}
@@ -34,6 +37,89 @@ _INTERVAL = 60
 _STARTUP_GRACE = timedelta(minutes=2)
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _JOB_SUFFIXES = (".gcode.3mf", ".3mf", ".gcode")
+_LIVE_CAMERA_MODES = {"thumbnail", "fill"}
+
+
+def _live_photo_token(provider_id: int, credential_key: str, printer_id: int, print_key: str, source: str) -> str:
+    digest = hmac.new(
+        credential_key.encode(),
+        f"notify-la-photo:{provider_id}:{printer_id}:{print_key}:{source}".encode(),
+        hashlib.sha256,
+    ).digest()[:24]
+    return base64.urlsafe_b64encode(digest).decode("ascii")
+
+
+def _build_live_picture(config: dict, external_url: str | None, photo_token: str | None) -> dict | None:
+    mode = config.get("live_activity_camera")
+    if mode not in _LIVE_CAMERA_MODES or not photo_token:
+        return None
+    base = _https_url(external_url)
+    if not base:
+        return None
+    url = _https_url(f"{base.rstrip('/')}/api/v1/notifications/photos/la_{photo_token}.jpg")
+    if not url or len(url) > 256:
+        return None
+    picture: dict[str, object] = {"url": url, "live": True}
+    if mode == "fill":
+        picture["fill"] = True
+    return picture
+
+
+async def _capture_printer_live_frame(printer_id: int, printer, source: str) -> bytes | None:
+    """Capture one camera frame for a Live Activity without toggling the chamber light."""
+    if not printer:
+        return None
+    try:
+        from backend.app.api.routes.camera import live_frame_for_capture, wait_for_live_frame
+        from backend.app.services.camera import apply_camera_rotation, capture_camera_frame_bytes
+        from backend.app.services.external_camera import capture_frame
+
+        async def _try_external() -> bytes | None:
+            if not (
+                getattr(printer, "external_camera_enabled", False) and getattr(printer, "external_camera_url", None)
+            ):
+                return None
+            snapshot_url = getattr(printer, "external_camera_snapshot_url", None)
+            cam_type = getattr(printer, "external_camera_type", None) or "mjpeg"
+            if not snapshot_url:
+                defer_ext, ext_live = live_frame_for_capture(printer_id, source="external")
+                if defer_ext and ext_live and len(ext_live) <= 2_500_000:
+                    return apply_camera_rotation(ext_live, getattr(printer, "camera_rotation", 0), logger)
+                if defer_ext and cam_type.lower() == "usb":
+                    return None
+            frame = await capture_frame(
+                printer.external_camera_url,
+                cam_type,
+                timeout=10,
+                snapshot_url=snapshot_url,
+            )
+            if frame and len(frame) <= 2_500_000:
+                return apply_camera_rotation(frame, getattr(printer, "camera_rotation", 0), logger)
+            return None
+
+        async def _try_chamber() -> bytes | None:
+            streaming, buffered = await wait_for_live_frame(printer_id)
+            if streaming:
+                if buffered and len(buffered) <= 2_500_000:
+                    return apply_camera_rotation(buffered, getattr(printer, "camera_rotation", 0), logger)
+                return None
+            if getattr(printer, "ip_address", None) and getattr(printer, "access_code", None):
+                frame = await capture_camera_frame_bytes(
+                    printer.ip_address,
+                    printer.access_code,
+                    getattr(printer, "model", None),
+                    timeout=12,
+                )
+                if frame and len(frame) <= 2_500_000:
+                    return apply_camera_rotation(frame, getattr(printer, "camera_rotation", 0), logger)
+            return None
+
+        if source == "external":
+            return (await _try_external()) or (await _try_chamber())
+        return (await _try_chamber()) or (await _try_external())
+    except Exception as exc:
+        logger.warning("Failed to capture Live Activity camera snapshot for printer %s: %s", printer_id, exc)
+        return None
 
 
 def _clean_job_title(filename: str) -> str:
@@ -194,11 +280,7 @@ class PrintSnapshot:
         native = config.get("live_activity_mode") == "native"
         privacy = config.get("live_activity_privacy") is True
         printer_title = printer_name.replace("\x00", "")[:80] or "Bambuddy"
-        filename = (
-            "Print in progress"
-            if privacy
-            else self.filename.replace("\x00", "")[:120]
-        )
+        filename = "Print in progress" if privacy else self.filename.replace("\x00", "")[:120]
         layer = f" · Layer {self.layer}/{self.layers}" if self.layers else ""
         progress = 0 if phase == "Preparing" else self.progress
         stage_label = phase
@@ -264,9 +346,7 @@ class PrintSnapshot:
         else:
             title = printer_title
             body = (
-                self.fault
-                if self.connected and self.fault and self.state in _RUNNING
-                else f"{filename}{layer}"[:170]
+                self.fault if self.connected and self.fault and self.state in _RUNNING else f"{filename}{layer}"[:170]
             )
             tint = config.get("live_activity_tint") or "#00AE42"
             ends_in = (
@@ -350,6 +430,7 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
         self._new_fallbacks: dict[int, str] = {}
         self._started_at: dict[int, datetime] = {}
         self._progress_resets: dict[int, tuple[float, datetime]] = {}
+        self._picture_attempted: dict[int, str | None] = {}
         self._finished: list[tuple[int, str | None, str]] = []
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
@@ -372,6 +453,7 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
         self._new_fallbacks.clear()
         self._started_at.clear()
         self._progress_resets.clear()
+        self._picture_attempted.clear()
         self._status_grace_until = None
 
     def observe(self, printer_id: int, state) -> None:
@@ -493,8 +575,19 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                 rows = (await db.scalars(select(NotificationLiveActivity))).all()
                 self._working_rows = rows
                 names = dict((await db.execute(select(Printer.id, Printer.name))).all()) if any_enabled else {}
+                wants_camera = any_enabled and any(
+                    self._eligible(p) and _config(p).get("live_activity_camera") in _LIVE_CAMERA_MODES
+                    for p in providers
+                )
+                printers = {p.id: p for p in (await db.scalars(select(Printer))).all()} if wants_camera else {}
+                external_url = ""
+                if wants_camera:
+                    from backend.app.api.routes.settings import get_setting
+
+                    external_url = ((await get_setting(db, "external_url")) or "").strip()
             finished, self._finished = self._finished, []
             snapshots = self._snapshots.copy()
+            frame_cache: dict[tuple[int, str], bytes | None] = {}
             for provider in providers:
                 config = _config(provider)
                 owned = [r for r in rows if r.provider_id == provider.id]
@@ -537,7 +630,14 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                         # The edit hook owns cleanup using the old credentials.
                         continue
                     if row.state == "ending":
-                        await self._end(row, config, row.end_reason or "STOPPED")
+                        await self._end(
+                            row,
+                            config,
+                            row.end_reason or "STOPPED",
+                            printer=printers.get(row.printer_id),
+                            external_url=external_url,
+                            frame_cache=frame_cache,
+                        )
                         continue
                     snapshot = snapshots.get(row.printer_id)
                     final = next(
@@ -552,12 +652,31 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                     same_print = snapshot and self._matches(row, snapshot, row.printer_id)
                     if final or not enabled or not selected or row.printer_id not in names:
                         await self._end(
-                            row, config, final or ("DISABLED" if not enabled or not selected else "STOPPED")
+                            row,
+                            config,
+                            final or ("DISABLED" if not enabled or not selected else "STOPPED"),
+                            printer=printers.get(row.printer_id),
+                            external_url=external_url,
+                            frame_cache=frame_cache,
                         )
                     elif snapshot and snapshot.connected and snapshot.state in _TERMINAL:
-                        await self._end(row, config, snapshot.state)
+                        await self._end(
+                            row,
+                            config,
+                            snapshot.state,
+                            printer=printers.get(row.printer_id),
+                            external_url=external_url,
+                            frame_cache=frame_cache,
+                        )
                     elif snapshot and snapshot.connected and snapshot.state in _RUNNING and not same_print:
-                        await self._end(row, config, "STOPPED")
+                        await self._end(
+                            row,
+                            config,
+                            "STOPPED",
+                            printer=printers.get(row.printer_id),
+                            external_url=external_url,
+                            frame_cache=frame_cache,
+                        )
                     elif snapshot is None and self._status_grace_until and _now() < self._status_grace_until:
                         # Allow reconnect time without leaving a switched-off
                         # printer's saved countdown running indefinitely.
@@ -591,11 +710,13 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                                 and snapshot.state in {"RUNNING", "PRINTING"}
                                 and snapshot.remaining_seconds > 0
                                 and not (
-                                    snapshot.layer < 1
-                                    and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255})
+                                    snapshot.layer < 1 and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255})
                                 )
                                 else None
                             ),
+                            printer=printers.get(row.printer_id) if snapshot and snapshot.connected else None,
+                            external_url=external_url,
+                            frame_cache=frame_cache,
                         )
                 if not enabled or self._quiet(provider):
                     continue
@@ -646,12 +767,12 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                             and not snapshot.fault
                             and snapshot.state in {"RUNNING", "PRINTING"}
                             and snapshot.remaining_seconds > 0
-                            and not (
-                                snapshot.layer < 1
-                                and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255})
-                            )
+                            and not (snapshot.layer < 1 and (snapshot.layers > 0 or snapshot.stage not in {0, -1, 255}))
                             else None
                         ),
+                        printer=printers.get(printer_id) if snapshot.connected else None,
+                        external_url=external_url,
+                        frame_cache=frame_cache,
                     )
             self._cleanup_pending = any(
                 row.state == "ending" and row.provider_id in {p.id for p in providers} for row in rows
@@ -700,15 +821,73 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
 
         return notification_service._is_in_quiet_hours(provider)
 
-    async def _sync(self, row, config, content, *, can_start, eta_seconds: int | None = None):
+    async def _prepare_live_picture(
+        self,
+        row,
+        config: dict,
+        printer,
+        external_url: str | None,
+        frame_cache: dict[tuple[int, str], bytes | None] | None,
+    ) -> dict | None:
+        source = "external" if config.get("live_activity_camera_source") == "external" else "chamber"
+        token_id = _live_photo_token(row.provider_id, row.credential_key, row.printer_id, row.print_key, source)
+        desired = _build_live_picture(config, external_url, token_id)
+        if desired is None:
+            return None
+        cache_key = (row.printer_id, source)
+        frame: bytes | None = None
+        if frame_cache is not None and cache_key in frame_cache:
+            frame = frame_cache[cache_key]
+        elif printer is not None:
+            frame = await _capture_printer_live_frame(row.printer_id, printer, source)
+            if frame_cache is not None:
+                frame_cache[cache_key] = frame
+        if frame:
+            try:
+                await asyncio.to_thread(save_live_activity_photo, frame, token_id)
+            except Exception as exc:
+                logger.warning("Failed to persist Live Activity snapshot for printer %s: %s", row.printer_id, exc)
+        has_file = await asyncio.to_thread(has_live_activity_photo, token_id)
+        return desired if has_file else None
+
+    async def _sync(
+        self,
+        row,
+        config,
+        content,
+        *,
+        can_start,
+        eta_seconds: int | None = None,
+        printer=None,
+        external_url: str | None = None,
+        frame_cache: dict[tuple[int, str], bytes | None] | None = None,
+    ):
         if self._retired_row(row):
             return
         now = _now()
         previous_content = json.loads(row.content)
+        source = "external" if config.get("live_activity_camera_source") == "external" else "chamber"
+        token_id = _live_photo_token(row.provider_id, row.credential_key, row.printer_id, row.print_key, source)
+        candidate_picture = _build_live_picture(config, external_url, token_id)
+        candidate_sig = json.dumps(candidate_picture, sort_keys=True) if candidate_picture else None
         title_changed = bool(row.activity_id and previous_content.get("title") != content.get("title"))
-        urgent = previous_content.get("status") != content.get("status") or title_changed
+        picture_config_changed = bool(
+            row.activity_id
+            and previous_content.get("picture") != candidate_picture
+            and (row.id not in self._picture_attempted or self._picture_attempted.get(row.id) != candidate_sig)
+        )
+        urgent = previous_content.get("status") != content.get("status") or title_changed or picture_config_changed
         if row.next_attempt_at and row.next_attempt_at > now and not (urgent and row.last_sent_at and not row.failures):
             return
+        self._picture_attempted[row.id] = candidate_sig
+        picture = await self._prepare_live_picture(row, config, printer, external_url, frame_cache)
+        if picture is not None:
+            content["picture"] = picture
+        elif previous_content.get("picture") is not None:
+            content["picture"] = None
+        else:
+            content.pop("picture", None)
+        picture_changed = bool(row.activity_id and previous_content.get("picture") != content.get("picture"))
         # Store an absolute deadline rather than repeatedly resetting a frozen
         # MQTT minute estimate. Refresh only when that estimate or phase changes.
         native = config.get("live_activity_mode") == "native"
@@ -752,9 +931,11 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                 else:
                     row.state = state or "active"
                     row.expires_at = _date(remote.get("expiresAt")) or row.expires_at
-                    if can_start and ((row.expires_at and row.expires_at <= now) or title_changed):
+                    if can_start and ((row.expires_at and row.expires_at <= now) or title_changed or picture_changed):
                         # Poll first: a dismissed tile must never be rolled over.
                         await api.end_activity(row.activity_id, token)
+                        if content.get("picture") is None:
+                            content.pop("picture", None)
                         row.activity_id = None
                         row.state = "pending"
                         await self._save(row)
@@ -762,6 +943,8 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                         if self._retired_row(row):
                             return
                         await api.update_activity(row.activity_id, token, content)
+                        if content.get("picture") is None:
+                            content.pop("picture", None)
                         row.content = json.dumps(content)
                         row.failures = 0
                         row.last_sent_at = now
@@ -777,6 +960,8 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
                 return
             if not can_start or row.state in _STOPPED:
                 return
+            if content.get("picture") is None:
+                content.pop("picture", None)
             row.state = "uncertain"
             row.content = json.dumps(content)
             await self._save(row)
@@ -841,8 +1026,21 @@ class NotifyLiveActivityService(NotifyWorkerLifecycle):
             )
             await db.commit()
 
-    async def _end(self, row, config, status):
+    async def _end(
+        self,
+        row,
+        config,
+        status,
+        *,
+        printer=None,
+        external_url: str | None = None,
+        frame_cache: dict[tuple[int, str], bytes | None] | None = None,
+    ):
         content = json.loads(row.content)
+        if config.get("live_activity_camera") in _LIVE_CAMERA_MODES and printer is not None:
+            picture = await self._prepare_live_picture(row, config, printer, external_url, frame_cache)
+            if picture is not None:
+                content["picture"] = picture
         terminal_status = {"COMPLETED": "Complete", "FINISH": "Complete", "FAILED": "Failed"}.get(status, "Stopped")
         content.update(
             status=terminal_status,

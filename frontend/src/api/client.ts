@@ -4380,6 +4380,8 @@ export interface NotifyConfig {
   live_activities?: boolean;
   lock_screen_widgets?: boolean;
   live_activity_mode?: 'classic' | 'native';
+  live_activity_camera?: 'off' | 'thumbnail' | 'fill';
+  live_activity_camera_source?: 'chamber' | 'external';
   live_activity_timezone?: string;
   live_activity_privacy?: boolean;
   live_activity_stage?: boolean;

@@ -931,7 +931,9 @@ def test_native_layout_formats_job_title_clock_eta_and_semantic_tints(monkeypatc
     assert long_content["trailing"] == "Fri 7:22 PM"
 
     # Pause and fault shift semantic tint and clear finish time
-    paused = PrintSnapshot.from_state(state(state="PAUSE", progress=85, layer_num=156, total_layers=168)).content("P2S", cfg)
+    paused = PrintSnapshot.from_state(state(state="PAUSE", progress=85, layer_num=156, total_layers=168)).content(
+        "P2S", cfg
+    )
     assert paused["trailing"] is None
     assert paused["status"] == "Paused"
     assert paused["tint"] == "#FF9F0A"
@@ -948,7 +950,9 @@ def test_native_layout_formats_job_title_clock_eta_and_semantic_tints(monkeypatc
 async def test_switching_to_native_layout_rolls_over_live_tile_title_and_pins_deadline(setup):
     service, api, factory, clock = setup
     clock[0] = datetime(2026, 12, 11, 1, 22)
-    service.observe(1, state(subtask_name="Spool_Shelf.gcode.3mf", remaining_time=402, progress=2, layer_num=1, total_layers=168))
+    service.observe(
+        1, state(subtask_name="Spool_Shelf.gcode.3mf", remaining_time=402, progress=2, layer_num=1, total_layers=168)
+    )
     await service.tick()
     assert api.start_activity.call_args.args[2]["title"] == "P1"
 
@@ -983,3 +987,111 @@ async def test_switching_to_native_layout_rolls_over_live_tile_title_and_pins_de
     assert ended["status"] == "Complete"
     assert ended["trailing"] is None
     assert ended["progress"] == 100
+
+
+@pytest.mark.asyncio
+async def test_live_activity_camera_snapshot_lifecycle_rollover_and_fallback(setup, tmp_path, monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from backend.app.models.settings import Settings
+    from backend.app.utils import notification_photos
+
+    photos_dir = tmp_path / "notification_photos"
+    monkeypatch.setattr(notification_photos, "notification_photos_dir", lambda: photos_dir)
+
+    # Create a >900 KB synthetic JPEG to verify automatic <900 KB normalization
+    big_img = Image.effect_mandelbrot((2000, 1500), (-2.0, -1.5, 1.0, 1.5), 64).convert("RGB")
+    raw_buf = io.BytesIO()
+    big_img.save(raw_buf, format="JPEG", quality=98)
+    chamber_bytes = b"chamber-jpeg-frame-1"
+    external_bytes = raw_buf.getvalue()
+
+    captured_calls: list[tuple[int, str]] = []
+
+    async def fake_capture(printer_id: int, printer, source: str):
+        captured_calls.append((printer_id, source))
+        return external_bytes if source == "external" else chamber_bytes
+
+    monkeypatch.setattr(module, "_capture_printer_live_frame", fake_capture)
+
+    service, api, factory, clock = setup
+    async with factory() as db:
+        db.add(Settings(key="external_url", value="https://bambu.tylermiranda.com"))
+        await db.commit()
+
+    # 1. Start without camera enabled -> no picture key
+    service.observe(1, state(progress=15, remaining_time=45))
+    await service.tick()
+    assert "picture" not in api.start_activity.call_args.args[2]
+    assert captured_calls == []
+
+    # 2. Enable thumbnail camera mid-print -> rolls over tile immediately and writes la_<token>.jpg
+    api.start_activity.return_value = {"activityId": "LA222222"}
+    async with factory() as db:
+        provider = await db.get(NotificationProvider, 1)
+        cfg = json.loads(provider.config)
+        cfg.update(live_activity_camera="thumbnail", live_activity_camera_source="chamber")
+        provider.config = json.dumps(cfg)
+        await db.commit()
+
+    await service.tick()
+    api.end_activity.assert_awaited_once_with("LA123456", "secret")
+    assert api.start_activity.await_count == 2
+    started_thumb = api.start_activity.call_args.args[2]
+    assert started_thumb["picture"]["live"] is True
+    assert "fill" not in started_thumb["picture"]
+    thumb_url = started_thumb["picture"]["url"]
+    assert thumb_url.startswith("https://bambu.tylermiranda.com/api/v1/notifications/photos/la_")
+    thumb_filename = thumb_url.rsplit("/", 1)[-1]
+    resolved_path = notification_photos.find_notification_photo(thumb_filename)
+    assert resolved_path is not None
+    assert resolved_path.read_bytes() == chamber_bytes
+    assert captured_calls == [(1, "chamber")]
+
+    # 3. Normal 60s tick updates file in-place and calls update_activity without rolling over
+    chamber_bytes = b"chamber-jpeg-frame-2"
+    clock[0] += timedelta(seconds=65)
+    service.observe(1, state(progress=25, remaining_time=40))
+    await service.tick()
+    assert api.start_activity.await_count == 2
+    assert api.update_activity.call_args.args[0] == "LA222222"
+    assert api.update_activity.call_args.args[2]["picture"] == {"url": thumb_url, "live": True}
+    assert resolved_path.read_bytes() == b"chamber-jpeg-frame-2"
+
+    # 4. Switch to Full-card photo + External camera -> new token URL, normalized JPEG <= 900 KB, rolls over tile
+    api.start_activity.return_value = {"activityId": "LA333333"}
+    async with factory() as db:
+        provider = await db.get(NotificationProvider, 1)
+        cfg = json.loads(provider.config)
+        cfg.update(live_activity_camera="fill", live_activity_camera_source="external")
+        provider.config = json.dumps(cfg)
+        await db.commit()
+
+    await service.tick()
+    assert api.end_activity.await_count == 2
+    assert api.start_activity.await_count == 3
+    started_fill = api.start_activity.call_args.args[2]
+    assert started_fill["picture"]["live"] is True
+    assert started_fill["picture"]["fill"] is True
+    ext_url = started_fill["picture"]["url"]
+    assert ext_url != thumb_url
+    ext_filename = ext_url.rsplit("/", 1)[-1]
+    ext_path = notification_photos.find_notification_photo(ext_filename)
+    assert ext_path is not None
+    assert len(ext_path.read_bytes()) <= 900_000
+
+    # 5. Disable camera mid-print -> rolls over back to standard icon-only tile without picture key
+    api.start_activity.return_value = {"activityId": "LA444444"}
+    async with factory() as db:
+        provider = await db.get(NotificationProvider, 1)
+        cfg = json.loads(provider.config)
+        cfg.update(live_activity_camera="off")
+        provider.config = json.dumps(cfg)
+        await db.commit()
+
+    await service.tick()
+    assert api.end_activity.await_count == 3
+    assert api.start_activity.await_count == 4
+    assert "picture" not in api.start_activity.call_args.args[2]

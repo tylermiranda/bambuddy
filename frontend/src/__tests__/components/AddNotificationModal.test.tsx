@@ -1061,6 +1061,8 @@ describe('AddNotificationModal — Notify!', () => {
     expect(screen.getByText(/Quiet hours block new activities; existing activities still update and end/)).toBeInTheDocument();
     await user.click(screen.getByText('Live Activity appearance'));
     await user.selectOptions(screen.getByLabelText('Card layout'), 'native');
+    await user.selectOptions(screen.getByLabelText('Camera snapshot'), 'thumbnail');
+    await user.selectOptions(screen.getByLabelText('Camera source'), 'external');
     await user.selectOptions(screen.getByLabelText('Hide file name on tile'), 'true');
     await user.selectOptions(screen.getByLabelText('Show print stage'), 'true');
     await user.selectOptions(screen.getByLabelText('Progress style'), 'segments');
@@ -1079,6 +1081,8 @@ describe('AddNotificationModal — Notify!', () => {
       config: {
         live_activities: true,
         live_activity_mode: 'native',
+        live_activity_camera: 'thumbnail',
+        live_activity_camera_source: 'external',
         live_activity_privacy: true,
         live_activity_stage: true,
         live_activity_style: 'segments',

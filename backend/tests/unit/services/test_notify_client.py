@@ -315,3 +315,22 @@ async def test_problem_alert_priority_and_per_printer_thread(event, time_sensiti
     assert success
     assert send.call_args.kwargs["time_sensitive"] is time_sensitive
     assert send.call_args.kwargs["group_type"] == "bambuddy-printer-42"
+
+
+@pytest.mark.parametrize(
+    "extra_config,valid",
+    [
+        ({"live_activity_camera": "off"}, True),
+        ({"live_activity_camera": "thumbnail", "live_activity_camera_source": "chamber"}, True),
+        ({"live_activity_camera": "fill", "live_activity_camera_source": "external"}, True),
+        ({"live_activity_camera": "video"}, False),
+        ({"live_activity_camera_source": "front"}, False),
+    ],
+)
+def test_notify_credentials_validates_live_activity_camera_options(extra_config, valid):
+    config = {"device_id": "ABC12345", "token": "secret", **extra_config}
+    if valid:
+        assert notify_credentials(config) == ("ABC12345", "secret")
+    else:
+        with pytest.raises(NotifyError):
+            notify_credentials(config)

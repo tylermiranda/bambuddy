@@ -404,6 +404,23 @@ export function AddNotificationModal({ provider, onClose }: AddNotificationModal
             help: t('notifications.notifyLayoutModeHelp'),
           },
           {
+            key: 'live_activity_camera', label: t('notifications.notifyCameraMode'), type: 'select', required: false, advanced: true,
+            options: [
+              { value: 'off', label: t('notifications.notifyCameraOff') },
+              { value: 'thumbnail', label: t('notifications.notifyCameraThumbnail') },
+              { value: 'fill', label: t('notifications.notifyCameraFill') },
+            ],
+            help: t('notifications.notifyCameraModeHelp'),
+          },
+          {
+            key: 'live_activity_camera_source', label: t('notifications.notifyCameraSource'), type: 'select', required: false, advanced: true,
+            options: [
+              { value: 'chamber', label: t('notifications.notifyCameraSourceChamber') },
+              { value: 'external', label: t('notifications.notifyCameraSourceExternal') },
+            ],
+            showIf: (cfg: Record<string, string>) => cfg.live_activity_camera === 'thumbnail' || cfg.live_activity_camera === 'fill',
+          },
+          {
             key: 'live_activity_privacy', label: t('notifications.notifyPrivacy'), type: 'select', required: false, advanced: true,
             options: [{ value: 'false', label: t('common.no') }, { value: 'true', label: t('common.yes') }],
             help: t('notifications.notifyPrivacyHelp'),

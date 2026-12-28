@@ -89,6 +89,10 @@ def notify_credentials(config: dict) -> tuple[str, str]:
         raise NotifyError("Notify! dashboard URL must be at most 512 characters")
     if config.get("live_activity_mode") not in (None, "", "classic", "native"):
         raise NotifyError("Notify! layout mode must be classic or native")
+    if config.get("live_activity_camera") not in (None, "", "off", "thumbnail", "fill"):
+        raise NotifyError("Notify! camera snapshot mode must be off, thumbnail, or fill")
+    if config.get("live_activity_camera_source") not in (None, "", "chamber", "external"):
+        raise NotifyError("Notify! camera source must be chamber or external")
     tz_name = config.get("live_activity_timezone")
     if tz_name:
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
